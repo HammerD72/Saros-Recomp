@@ -1,8 +1,8 @@
 # Renderer fixes after RC3
 
-Thirty-three patches for the performance renderer of [PC Kit v0.4.0 RC3](../pc-kit-rc3/README.md). They go after four kinds of reports: the picture stops while the process stays open, the graphics device is lost, textures are missing or wrong, and a rare crash while loading. Others take away places where the renderer itself ends the game.
+Thirty-six patches for the performance renderer of [PC Kit v0.4.0 RC3](../pc-kit-rc3/README.md). They go after four kinds of reports: the picture stops while the process stays open, the graphics device is lost, textures are missing or wrong, and a rare crash while loading. Others take away places where the renderer itself ends the game.
 
-**Status: built and checked, not yet tried in the game.** The series builds with the documented toolchain and passes the renderer's ABI, visibility shader and shader generation checks. The problems were found by reading the code and the fixes of two related projects. Nobody has confirmed yet that a report goes away with these patches. There was no AMD card to test on.
+**Status: built, checked, and tried at the start of the prologue on one PC** (Windows 11, i7-12700K, RTX 4070 SUPER). The series builds with the documented toolchain and passes the renderer's ABI, visibility shader and shader generation checks. On December 27 it ran the game 41 times for one to seven minutes, most of them with the PS5's quality levels and 10 of them with all 36 patches. What came up is described under [First runs in the game](#first-runs-in-the-game). Later parts of the game, long sessions and AMD cards have not been tried, and nobody has confirmed yet that a report goes away with these patches.
 
 | Patch | What it changes | Report | Setting for the old way |
 | --- | --- | --- | --- |
@@ -39,6 +39,9 @@ Thirty-three patches for the performance renderer of [PC Kit v0.4.0 RC3](../pc-k
 | [31](31-one-missing-instruction.patch) | The shader translator knows one more instruction, `V_CMPX_NGE_F16`. Twelve compute shaders of the game use it | Game closes, "unsupported decoded instruction in CFG" in the log | |
 | [32](32-clean-up-behind-a-stop.patch) | When `KYTY_FALLBACKS=1` leaves out a shader, what it had taken on the way is given back | None. Only for that setting, see below | |
 | [33](33-look-for-blocks-once.patch) | On NVIDIA cards, large compute shaders are ready much sooner: the slowest one in 0.2 s instead of 9 s. The shaders themselves stay the same | Stutter, or a wait of seconds, when something new appears | |
+| [34](34-give-pages-back-one-by-one.patch) | Memory with GPU results goes back to the game page by page. RC3 could hold back a page for ever because of the page beside it | Picture stops | `KYTY_RELEASE_SINGLE_PAGES=0` |
+| [35](35-buffers-without-a-valid-description.patch) | A shader that reads a buffer whose description the game has not filled in yet gets zeros, instead of ending the game | Game closes, "buffer descriptor has reserved dst_sel" in the log | `KYTY_RESERVED_SELECTOR_READS_ZERO=0` |
+| [36](36-never-hang-over-a-page.patch) | If the game asks for the same page over and over and never gets it, the log says what is noted about the page, and the page is given back by force | Picture stops, two threads at full load | `KYTY_BREAK_ENDLESS_FAULTS=0` |
 
 Each setting goes into the kit's `windows/drop_in/performance-environment.json`, next to the other `KYTY_` settings. With them one build can be compared with and without each change.
 
@@ -62,6 +65,16 @@ The same run showed which shaders take long. The kit splits the game's 64 lane c
 
 Patches 16 and 19 close other gaps where old bytes could land on newer ones in game memory. Neither has been matched to a report.
 
+## First runs in the game
+
+**One freeze, patches 34 and 36.** One run stopped after half a minute, and the report of patch 14 showed why: the game's render thread asked for the same results of the GPU again and again, although all GPU work was done. RC3's code has a gap that leads there. A thread of the game may take back a group of finished pages by itself. When the GPU had written to one page of the group again, the notes of the whole group stayed, and a page behind such a note was never let through. Patch 34 closes that gap. **This is the likely cause, not a proven one:** in a test build that leaves such notes behind more often, a run with the old code did not freeze either. That is why patch 36 is there. If it happens again, the game goes on, and a line that starts with `[endless-fault]` names the state of that page.
+
+**One stop with ray tracing, patch 35.** With `r.RayTracing=1` one run ended after half a minute, because a shader ran before the game had filled in the description of one of its buffers.
+
+**A second freeze, still open.** With ray tracing on, another run stopped after 40 seconds. There the GPU itself did not finish its work. RC3's profile has ray tracing off. Better leave it off for now.
+
+**A crash that is no fault of the renderer.** The game crashed in its own code when a test switched `r.VolumetricFog` on while it was running. A normal start does not do that.
+
 ## Build
 
 1. Follow step 1 of [Rebuild RC3](../pc-kit-rc3/README.md#rebuild-rc3) up to and including `renderer.patch`.
@@ -73,15 +86,15 @@ Patches 16 and 19 close other gaps where old bytes could land on newer ones in g
 
 3. Run `build.py`, `check.py` and `check_shader.py` as described there, and use the resulting `build/kyty_gpu.prx` as the performance renderer.
 
-Apply 01 before 07, 02 and 09 before 13, 03 and 04 before 06, 01, 07 and 08 before 16, 13 before 23, 16 before 17, 04 and 25 before 26, and 06 before 28. The others do not depend on each other. 07 needs 01 because it waits for the thread that 01 keeps from getting stuck.
+Apply 01 before 07, 02 and 09 before 13, 03 and 04 before 06, 01, 07 and 08 before 16, 13 before 23, 16 before 17, 04 and 25 before 26, 06 before 28, 19 before 34, and 34 before 36. The others do not depend on each other. 07 needs 01 because it waits for the thread that 01 keeps from getting stuck.
 
 ## What to send with a report
 
-`last-game.log`. The lines that start with `[freeze]`, `[lost-device]`, `[kyty-table-texture]`, `[kyty-completion]`, `[kyty-metadata]`, `[kyty-write-back]`, `[kyty-image-heap]`, `[kyty-labels]`, `[kyty-buffers]`, `[kyty-memory]`, `[buffer-gc]` and `[present]` come from these patches. So do some of the lines that start with `[HACK]` and `[alias-import]`.
+`last-game.log`. The lines that start with `[freeze]`, `[lost-device]`, `[kyty-table-texture]`, `[kyty-completion]`, `[kyty-metadata]`, `[kyty-write-back]`, `[kyty-image-heap]`, `[kyty-labels]`, `[kyty-buffers]`, `[kyty-memory]`, `[buffer-gc]`, `[endless-fault]` and `[present]` come from these patches. So do some of the lines that start with `[HACK]` and `[alias-import]`.
 
 ## A setting to try without these patches
 
-RC3 can leave out a draw or a compute job whose shader it cannot translate, and ignore registers it does not know, instead of ending the game. On Windows that is switched off. `KYTY_FALLBACKS=1` switches it on, and the log then has a `[HACK]` line for what was left out. In a test without the game it caught such stops in this build. Nobody has tried it in the game yet. Patch 32 makes it clean up behind itself. It is worth a try when the game closes and the log says `--- Error ---` or `--- Fatal Error ---` next to a shader.
+RC3 can leave out a draw or a compute job whose shader it cannot translate, and ignore registers it does not know, instead of ending the game. On Windows that is switched off. `KYTY_FALLBACKS=1` switches it on, and the log then has a `[HACK]` line for what was left out. In a test without the game it caught such stops in this build. In the runs of December 27 it was on several times and did no harm. Patch 32 makes it clean up behind itself. It is worth a try when the game closes and the log says `--- Error ---` or `--- Fatal Error ---` next to a shader.
 
 ## Sources
 

@@ -1,0 +1,40 @@
+diff --git a/source/core/kyty/graphics/shader/recompiler/backend/spirv/spirvEmitterMemory.cpp b/source/core/kyty/graphics/shader/recompiler/backend/spirv/spirvEmitterMemory.cpp
+index 7e027d9c47119fa1625bee7c2fa54aedc28d26e4..b808e4eabfc6eb846c145adc81fc43712a389382 100644
+--- a/source/core/kyty/graphics/shader/recompiler/backend/spirv/spirvEmitterMemory.cpp
++++ b/source/core/kyty/graphics/shader/recompiler/backend/spirv/spirvEmitterMemory.cpp
+@@ -1,11 +1,13 @@
+ #include "graphics/shader/recompiler/backend/spirv/spirvEmitterInstructions.h"
+ 
++#include "common/hackNotice.h"
+ #include "graphics/host_gpu/renderer/cache/bufferCache.h"
+ #include "graphics/shader/SpirvLoopFuel.h"
+ #include "graphics/shader/recompiler/frontend/decode/ShaderDecoder.h"
+ 
+ #include <algorithm>
+ #include <bit>
++#include <cstdlib>
+ #include <tuple>
+ #include <utility>
+ 
+@@ -774,8 +776,19 @@ FormattedSource ResolveFormattedSource(ValueEmitContext& ctx, const IR::MemoryIn
+ 	                                output_component);
+ 	const auto source = Format::ResolveFormattedSource(info, selector);
+ 	if (source.kind == FormattedSourceKind::Invalid) {
+-		ExitDescriptorBindingFailure(ctx.state, IR::DescriptorBindingKind::Buffers, mem.resource,
+-		                             "buffer descriptor has reserved dst_sel");
++		// The game sometimes runs a shader before it has filled in the description of a buffer. The PS5 reads zeros then.
++		// It is no reason to end the game. KYTY_RESERVED_SELECTOR_READS_ZERO=0 is the old way.
++		static const bool reads_zero = [] {
++			const char* value = std::getenv("KYTY_RESERVED_SELECTOR_READS_ZERO");
++			return value == nullptr || value[0] != '0';
++		}();
++		if (!reads_zero) {
++			ExitDescriptorBindingFailure(ctx.state, IR::DescriptorBindingKind::Buffers, mem.resource,
++			                             "buffer descriptor has reserved dst_sel");
++		}
++		Common::HackNotice::Report("a buffer whose description is not valid reads as zero", "spirvEmitterMemory",
++		                           ctx.state.program.shader_hash, mem.resource, "its component selector is reserved, or its format unknown");
++		return FormattedSource {};
+ 	}
+ 	return source;
+ }
