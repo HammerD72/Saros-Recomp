@@ -1,0 +1,31 @@
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp b/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp
+index 2ac2a3bf55bc7d7e8c7a3de2cbe1cec90d7f8282..1f128b4ddd3a440bbd801c0a289e7cbc862458eb 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp
++++ b/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp
+@@ -3140,7 +3140,7 @@ void TextureCache::ReleaseDepthCopies(ImageId color_id) {
+ 		auto& copy             = m_slot_images[copy_id];
+ 		copy.depth_copy_source = {};
+ 		copy.binding.needs_rebind = true;
+-		copy.StateChanged();
++		copy.HeapChanged();
+ 		EraseLater(copy_id);
+ 	}
+ 	m_depth_copies.erase(found);
+@@ -3437,7 +3437,7 @@ void TextureCache::ReleaseStencilCopies(ImageId association) {
+ 		auto& copy                = m_slot_images[copy_id];
+ 		copy.depth_copy_source    = {};
+ 		copy.binding.needs_rebind = true;
+-		copy.StateChanged();
++		copy.HeapChanged();
+ 		EraseLater(copy_id);
+ 	}
+ 	m_stencil_copies.erase(found);
+@@ -3619,7 +3619,7 @@ void TextureCache::ReleaseBlockCopies(ImageId source_id) {
+ 		copy.block_copy_source            = {};
+ 		copy.block_copy_pending_writeback = false;
+ 		copy.binding.needs_rebind         = true;
+-		copy.StateChanged();
++		copy.HeapChanged();
+ 		EraseLater(copy_id);
+ 	}
+ 	m_block_copies.erase(found);

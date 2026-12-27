@@ -1,0 +1,242 @@
+diff --git a/source/core/kyty/graphics/host_gpu/memoryLimits.h b/source/core/kyty/graphics/host_gpu/memoryLimits.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..4587b990b9561c2078ecbd9b485895bab080bf8a
+--- /dev/null
++++ b/source/core/kyty/graphics/host_gpu/memoryLimits.h
+@@ -0,0 +1,36 @@
++#ifndef EMULATOR_INCLUDE_EMULATOR_GRAPHICS_MEMORYLIMITS_H_
++#define EMULATOR_INCLUDE_EMULATOR_GRAPHICS_MEMORYLIMITS_H_
++
++#include <algorithm>
++#include <cstdint>
++#include <cstdlib>
++
++namespace Libs::Graphics {
++
++// From how much device memory in use the texture and the buffer cache free what the game does not use at the moment.
++struct MemoryLimits {
++	uint64_t idle     = 0; // images that were not used for a long time (KYTY_TEXTURE_GC_IDLE_MS)
++	uint64_t pressure = 0; // also what was not used for a second or two
++	uint64_t critical = 0; // also buffers the GPU has written, which makes the renderer wait for the GPU
++};
++
++// KYTY_LATE_MEMORY_LIMITS=1: count the memory as short only when little of it is left. The usual limits want 60 % of
++// 8 GiB to stay free. That makes a card with 12 GB short of memory from about 5 GiB in use, which Saros needs all the time.
++[[nodiscard]] inline bool LateMemoryLimits() noexcept {
++	static const bool on = [] {
++		const char* value = std::getenv("KYTY_LATE_MEMORY_LIMITS");
++		return value != nullptr && value[0] == '1';
++	}();
++	return on;
++}
++
++// budget: what the driver lets the game use, less an eighth of it or 1 GiB (GraphicContext::GetTotalMemoryBudget).
++[[nodiscard]] constexpr MemoryLimits LateLimits(uint64_t budget) noexcept {
++	constexpr uint64_t GiB     = 1024ull * 1024 * 1024;
++	const uint64_t     reserve = std::min(std::clamp(budget / 8, GiB, 2 * GiB), budget / 4);
++	return {.idle = budget / 2, .pressure = budget - reserve, .critical = budget - reserve / 2};
++}
++
++}
++
++#endif
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.cpp b/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.cpp
+index 340a7e06b0aca8a539719f0748ae818a670fe3fd..8ea34a5a407a6042a75028eb133708949eb79987 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.cpp
++++ b/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.cpp
+@@ -25,6 +25,7 @@
+ #include "graphics/guest_gpu/graphicsRun.h"
+ #include "graphics/guest_gpu/scout.h"
+ #include "graphics/host_gpu/graphicContext.h"
++#include "graphics/host_gpu/memoryLimits.h"
+ #include "graphics/host_gpu/renderer/cache/textureCache.h"
+ #include "graphics/host_gpu/renderer/commandScheduler.h"
+ #include "graphics/host_gpu/renderer/execHelpers.h"
+@@ -852,6 +853,16 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
+ 	const auto critical  = std::min(budget - 2 * threshold / 10, budget - GiB / 2);
+ 	m_trigger_gc_memory  = static_cast<uint64_t>(std::max<int64_t>(expected, GiB));
+ 	m_critical_gc_memory = static_cast<uint64_t>(std::max<int64_t>(critical, 2 * GiB));
++	if (LateMemoryLimits()) {
++		ApplyLateMemoryLimits();
++	}
++}
++
++// Called in every round: the driver's budget changes with what else uses the card.
++void BufferCache::ApplyLateMemoryLimits() {
++	const auto limits    = LateLimits(m_graphics.GetTotalMemoryBudget());
++	m_trigger_gc_memory  = limits.pressure;
++	m_critical_gc_memory = limits.critical;
+ }
+ 
+ BufferCache::~BufferCache() {
+@@ -7712,14 +7723,42 @@ bool BufferCache::DealiasRange(uint64_t vaddr, uint64_t size) {
+ 	return !found.empty();
+ }
+ 
++void BufferCache::ReportGarbageCollection() {
++	static const bool on = [] {
++		const char* value = std::getenv("KYTY_TEXTURE_GC_LOG");
++		return value != nullptr && *value != '\0' && *value != '0';
++	}();
++	if (!on) {
++		return;
++	}
++	const auto now = std::chrono::steady_clock::now();
++	if (m_gc_report.until == std::chrono::steady_clock::time_point {}) {
++		m_gc_report.until = now + std::chrono::seconds(10);
++	} else if (now >= m_gc_report.until) {
++		std::fprintf(stderr,
++		             "[buffer-gc] use %" PRIu64 " MiB (releases from %" PRIu64 " MiB, what the GPU has written from %" PRIu64
++		             " MiB); last 10 s: %" PRIu64 " rounds, %" PRIu64 " buffers released (%" PRIu64 " MiB), %" PRIu64
++		             " waits for the GPU, %.1f ms\n",
++		             m_total_used_memory >> 20, m_trigger_gc_memory >> 20, m_critical_gc_memory >> 20, m_gc_report.rounds,
++		             m_gc_report.released, m_gc_report.released_bytes >> 20, m_gc_report.waits,
++		             std::chrono::duration<double, std::milli>(m_gc_report.waited).count());
++		m_gc_report = {.until = now + std::chrono::seconds(10)};
++	}
++	m_gc_report.rounds++;
++}
++
+ void BufferCache::RunGarbageCollector() {
+ 	DrainSelfReleasedHostRanges();
+ 	ProcessAliasWork();
+ 	const auto tick = m_gc_tick++;
+ 	CollectStaleBuffers(tick);
+ 	if (m_graphics.CanReportMemoryUsage()) {
++		if (LateMemoryLimits()) {
++			ApplyLateMemoryLimits();
++		}
+ 		m_total_used_memory = m_graphics.GetDeviceMemoryUsage();
+ 	}
++	ReportGarbageCollection();
+ 	if (m_total_used_memory < m_trigger_gc_memory) {
+ 		return;
+ 	}
+@@ -7756,6 +7795,8 @@ void BufferCache::RunGarbageCollector() {
+ 			if (m_record_released) {
+ 				m_released_ranges.Add(buffer.CpuAddress(), buffer.Size());
+ 			}
++			m_gc_report.released++;
++			m_gc_report.released_bytes += buffer.Size();
+ 			DeleteBuffer(id);
+ 			Common::DebugCounters::Add(Common::DebugCounters::Counter::BufferEvictions);
+ 		}
+@@ -7773,10 +7814,15 @@ void BufferCache::RunGarbageCollector() {
+ 	}
+ 
+ 	const auto completion_tick = m_scheduler.CurrentTick();
++	const auto wait_start      = std::chrono::steady_clock::now();
+ 	m_scheduler.Wait(completion_tick);
+ 	m_scheduler.WaitPriorityOperations(completion_tick);
++	m_gc_report.waits++;
++	m_gc_report.waited += std::chrono::steady_clock::now() - wait_start;
+ 	for (const auto id: dirty_buffers) {
+ 		auto& buffer = m_slot_buffers[id];
++		m_gc_report.released++;
++		m_gc_report.released_bytes += buffer.Size();
+ 		UnmarkGpuModified(buffer.CpuAddress(), buffer.Size());
+ 		m_memory_tracker.MarkRegionAsCpuModified(buffer.CpuAddress(), buffer.Size());
+ 		if (m_record_released) {
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.h b/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.h
+index 80d21e26e1d5bc0cc4f4ec1e5fc43278589976fc..888cc6dbe2d534a963d8ae1ab8e786953783af15 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.h
++++ b/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.h
+@@ -312,6 +312,7 @@ public:
+ 		return buffer != nullptr && !buffer->is_deleted && buffer->IsInBounds(vaddr, size) ? *owner : BufferId {};
+ 	}
+ 	void               RunGarbageCollector();
++	void               ApplyLateMemoryLimits();
+ 	[[nodiscard]] bool NeedsCommitWriteTicks() const noexcept {
+ 		return m_has_self_released_host.load(std::memory_order_acquire) ||
+ 		       !m_pending_writes.empty() || m_device_address_pending || m_flush_requested;
+@@ -896,6 +897,16 @@ private:
+ 	uint64_t m_trigger_gc_memory  = 1ull * 1024 * 1024 * 1024;
+ 	uint64_t m_critical_gc_memory = 2ull * 1024 * 1024 * 1024;
+ 	uint64_t m_gc_tick            = 0;
++	struct GcReport { // KYTY_TEXTURE_GC_LOG=1: what the last 10 s cost
++		std::chrono::steady_clock::time_point until {};
++		uint64_t                              rounds         = 0;
++		uint64_t                              released       = 0;
++		uint64_t                              released_bytes = 0;
++		uint64_t                              waits          = 0;
++		std::chrono::nanoseconds              waited {};
++	};
++	GcReport m_gc_report;
++	void     ReportGarbageCollection();
+ 	uint64_t m_pinned_kept_rounds = 0; // rounds in which short memory would have taken a buffer shaders reach by address
+ 	void                                       NoteBufferRegions(const Buffer& buffer, bool insert);
+ 	void                                       GrowRegionTables(uint64_t region);
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp b/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp
+index 17eb68c025559489dfdb84993e771acf481de61a..2ac2a3bf55bc7d7e8c7a3de2cbe1cec90d7f8282 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp
++++ b/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp
+@@ -13,6 +13,7 @@
+ #include "graphics/guest_gpu/graphicsRun.h"
+ #include "graphics/guest_gpu/tile.h"
+ #include "graphics/host_gpu/graphicContext.h"
++#include "graphics/host_gpu/memoryLimits.h"
+ #include "graphics/host_gpu/renderer/cache/bufferCache.h"
+ #if defined(ANYPS5_KYTY)
+ #include "graphics/host_gpu/renderer/cache/compareWriteBack.h"
+@@ -231,6 +232,14 @@ TextureCache::TextureCache(GraphicContext& graphics, CommandScheduler& scheduler
+ 	// KYTY_TEXTURE_GC_LOG=1: print the thresholds, and every 10 s the memory use and what was freed.
+ 	if (const char* value = std::getenv("KYTY_TEXTURE_GC_TRIGGER_MIB"); value != nullptr && *value != '\0') {
+ 		m_trigger_gc_memory = std::strtoull(value, nullptr, 10) * 1024ull * 1024ull;
++		m_trigger_gc_set    = true;
++	}
++	if (m_graphics.CanReportMemoryUsage() && LateMemoryLimits()) {
++		ApplyLateMemoryLimits();
++		std::fprintf(stderr,
++		             "[kyty-memory] late limits: of a budget of %" PRIu64 " MiB, memory counts as short from %" PRIu64
++		             " MiB in use and as very short from %" PRIu64 " MiB\n",
++		             m_graphics.GetTotalMemoryBudget() >> 20, m_pressure_gc_memory >> 20, m_critical_gc_memory >> 20);
+ 	}
+ 	if (const char* value = std::getenv("KYTY_TEXTURE_GC_AGE"); value != nullptr && *value != '\0') {
+ 		m_gc_base_age = std::max<uint64_t>(1, std::strtoull(value, nullptr, 10));
+@@ -251,6 +260,16 @@ TextureCache::TextureCache(GraphicContext& graphics, CommandScheduler& scheduler
+ #endif
+ }
+ 
++// Called in every round: the driver's budget changes with what else uses the card.
++void TextureCache::ApplyLateMemoryLimits() {
++	const auto limits    = LateLimits(m_graphics.GetTotalMemoryBudget());
++	m_pressure_gc_memory = limits.pressure;
++	m_critical_gc_memory = limits.critical;
++	if (!m_trigger_gc_set) {
++		m_trigger_gc_memory = limits.idle;
++	}
++}
++
+ TextureCache::~TextureCache() {
+ 	m_slot_images.ForEach([&](ImageId id, const Image& image) {
+ 		if (image.registered) {
+@@ -5427,6 +5446,9 @@ void TextureCache::RunGarbageCollector() {
+ 	DiscardParkedImages(0, 0);
+ 	CollectIdleBlockCopiesLocked();
+ 	if (m_graphics.CanReportMemoryUsage()) {
++		if (LateMemoryLimits()) {
++			ApplyLateMemoryLimits();
++		}
+ 		m_total_used_memory = m_graphics.GetDeviceMemoryUsage();
+ 	}
+ 	uint64_t idle_age = 0;
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.h b/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.h
+index ed081ab0d1e01011a8f3aff3bf40fb5c5b874c90..c73481bdc36442d112125187a582c332d376ebfc 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.h
++++ b/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.h
+@@ -251,6 +251,7 @@ public:
+ 	void PinImage(TableImageRef ref);
+ 	void UnpinImage(TableImageRef ref);
+ 	void RunGarbageCollector();
++	void ApplyLateMemoryLimits();
+ 
+ private:
+ 	struct MetaDataInfo {
+@@ -583,6 +584,7 @@ private:
+ 	std::map<uint64_t, MetaDataInfo>                  m_surface_metas;
+ 	uint64_t                                          m_total_used_memory  = 0;
+ 	uint64_t                                          m_trigger_gc_memory  = 0;
++	bool                                              m_trigger_gc_set     = false; // by KYTY_TEXTURE_GC_TRIGGER_MIB
+ 	uint64_t                                          m_pressure_gc_memory = 1536ull * 1024 * 1024;
+ 	uint64_t         m_critical_gc_memory     = 3ull * 1024 * 1024 * 1024;
+ 	uint64_t         m_gc_tick                = 0;

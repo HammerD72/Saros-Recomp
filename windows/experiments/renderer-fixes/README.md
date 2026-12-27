@@ -1,6 +1,6 @@
 # Renderer fixes after RC3
 
-Twenty patches for the performance renderer of [PC Kit v0.4.0 RC3](../pc-kit-rc3/README.md). They go after four kinds of reports: the picture stops while the process stays open, the graphics device is lost, textures are missing or wrong, and a rare crash while loading.
+Thirty-three patches for the performance renderer of [PC Kit v0.4.0 RC3](../pc-kit-rc3/README.md). They go after four kinds of reports: the picture stops while the process stays open, the graphics device is lost, textures are missing or wrong, and a rare crash while loading. Others take away places where the renderer itself ends the game.
 
 **Status: built and checked, not yet tried in the game.** The series builds with the documented toolchain and passes the renderer's ABI, visibility shader and shader generation checks. The problems were found by reading the code and the fixes of two related projects. Nobody has confirmed yet that a report goes away with these patches. There was no AMD card to test on.
 
@@ -26,6 +26,19 @@ Twenty patches for the performance renderer of [PC Kit v0.4.0 RC3](../pc-kit-rc3
 | [18](18-metadata-in-unmapped-memory.patch) | A texture whose metadata lies in unmapped memory no longer ends the game | Game closes, "failed to read color metadata" in the log | |
 | [19](19-keep-shared-memory.patch) | Old copies are no longer stored over memory that the game and the GPU share | None known | `KYTY_KEEP_SHARED_MEMORY=0` |
 | [20](20-mark-pages-before-import.patch) | Handing memory to the GPU no longer undoes what the game writes there at that moment | Random crash while loading | `KYTY_IMPORT_PREPARE_WRITES=0` |
+| [21](21-labels-when-the-work-is-done.patch) | The game sees the mark for finished GPU work when the GPU has done that work, not when the renderer has recorded it. **Off until you switch it on**, because it changes the timing of every frame. RC3 has a setting of this name, but its marks still came early | Device lost, wrong pictures | On with `KYTY_LABELS_AT_COMPLETION=1` |
+| [22](22-nothing-to-read-back.patch) | Freeing a buffer when video memory runs short no longer ends the game when there is nothing to read back from it | Game closes, "Not implemented (!DownloadBufferMemory" in the log | |
+| [23](23-full-image-heap.patch) | When the renderer's heap for table textures is full, what no longer fits is drawn without it | Game closes, "image heaps exceed" in the log | |
+| [24](24-code-pages-for-the-walkers.patch) | Code that the renderer generates gets memory pages of its own, not pages of the C runtime's heap. In AnyPS5 such a page lost its right to run while a game ran | Random crash | |
+| [25](25-keep-buffers-in-use.patch) | When video memory is short, a buffer that shaders reach only by address is kept while they use it. RC3 freed it after one or two seconds, but it looks for such use only every two to four seconds. The next read then gave zeros | Wrong or missing picture parts for a moment | |
+| [26](26-later-memory-limits.patch) | Video memory counts as short only when little of it is left. **Off until you switch it on**, because nobody has measured yet how much Saros frees | Stutter on cards with 8 to 12 GB | On with `KYTY_LATE_MEMORY_LIMITS=1` |
+| [27](27-gpu-results-next-to-writes.patch) | What a shader wrote through an address is no longer lost when the game writes to a page next to it. Only the first such write to a page still can be | Missing or flickering things | `KYTY_SPARE_NOTED_PAGES=0` |
+| [28](28-tell-the-heap-about-copies.patch) | When a copy of a depth, stencil or compressed image is released, shaders no longer go on reading it through the heap for table textures | Device lost, wrong textures | |
+| [29](29-grow-images.patch) | When something asks for more layers than a stored image has, the image grows and keeps what the GPU drew into it. Before, it was thrown away and loaded again from older data | Missing or old picture parts | `KYTY_GROW_IMAGES=0` |
+| [30](30-follow-shared-masks-once.patch) | The shader translator follows each part of a condition only once. Before, the work doubled with every test in a row, and one pixel shader of the game never got through | Picture stops, or something stays invisible | |
+| [31](31-one-missing-instruction.patch) | The shader translator knows one more instruction, `V_CMPX_NGE_F16`. Twelve compute shaders of the game use it | Game closes, "unsupported decoded instruction in CFG" in the log | |
+| [32](32-clean-up-behind-a-stop.patch) | When `KYTY_FALLBACKS=1` leaves out a shader, what it had taken on the way is given back | None. Only for that setting, see below | |
+| [33](33-look-for-blocks-once.patch) | On NVIDIA cards, large compute shaders are ready much sooner: the slowest one in 0.2 s instead of 9 s. The shaders themselves stay the same | Stutter, or a wait of seconds, when something new appears | |
 
 Each setting goes into the kit's `windows/drop_in/performance-environment.json`, next to the other `KYTY_` settings. With them one build can be compared with and without each change.
 
@@ -41,6 +54,12 @@ Each setting goes into the kit's `windows/drop_in/performance-environment.json`,
 
 **Patches 11 and 20, random crash while loading.** Saros crashed once in 102 launches, while it was building its navigation mesh. To share memory with the GPU, the renderer imports it into Vulkan. That import reads the first byte of every 4 KB page and writes it back (seen on Windows 11 with an RTX 4070 SUPER). If the game writes that byte in between, its write is undone. The bad address in the crash fits that: it was the first thing on such a page, only its lowest byte was wrong, and 35 imports had just been logged. RC3 makes the game wait during an import, but about 3 in 100 went ahead without that, most of them in the busy part of loading where the crash was. Patch 11 puts those off until the game can wait. Patch 20 prepares the pages first. In a test without the game that left about one in a hundred of the lost writes, and the import itself was about ten times faster. This is the best lead, not a proven cause: the crash has not come back since, not even in ten launches without the guard.
 
+**Patches 22, 25 and 26, cards with 8 to 12 GB.** From a certain amount of video memory in use, the renderer frees what was not used for a second or two. By its formula that is about 2.6 GB on a card with 8 GB and about 5.2 GB on one with 12 GB. From a second limit, about 5 GB on a card with 8 GB, it also frees buffers that the GPU has written, and waits for the GPU each time. A note in RC3's source puts Saros at 5.5 to 6.6 GB. So these cards may free and reload things for most of the game. RC3 ended the game at the first written buffer that had nothing to read back (22). It also freed buffers that shaders were still reading (25). Patch 26 adds later limits to try: about 5.4 GB on a card with 8 GB and 8.8 GB on one with 12 GB. With `KYTY_TEXTURE_GC_LOG=1` the log says every ten seconds how much memory is in use and how much was freed. This has not been tested on such a card yet.
+
+**Patches 30, 31 and 33, every shader of the game.** All 35,776 different shader programs in the game's files (version 01.000) went through RC3's translator without the game. Twelve compute shaders ended it (31). Two pixel shaders never finished (30); both belong to a debug material of the engine, so the game probably never draws them. None of the fourteen is in the lists of shaders recorded so far, but those hold only about 2,500 programs. So it is open whether the game asks for them.
+
+The same run showed which shaders take long. The kit splits the game's 64 lane compute shaders for NVIDIA cards, which have 32 lanes, and for large shaders that step looked up the same blocks again and again (33). In that run 36 shaders took between 0.4 and 11 seconds, and nine of them are in the recorded lists. For AMD cards, where this step is not needed, none took longer than 0.2 seconds. One after the other, the 16 slowest took 56 seconds, and with patch 33 they take one. The finished shaders are exactly the same as before; all of them were compared.
+
 Patches 16 and 19 close other gaps where old bytes could land on newer ones in game memory. Neither has been matched to a report.
 
 ## Build
@@ -54,11 +73,15 @@ Patches 16 and 19 close other gaps where old bytes could land on newer ones in g
 
 3. Run `build.py`, `check.py` and `check_shader.py` as described there, and use the resulting `build/kyty_gpu.prx` as the performance renderer.
 
-Apply 01 before 07, 02 before 13, 03 and 04 before 06, 01, 07 and 08 before 16, and 16 before 17. The others do not depend on each other. 07 needs 01 because it waits for the thread that 01 keeps from getting stuck.
+Apply 01 before 07, 02 and 09 before 13, 03 and 04 before 06, 01, 07 and 08 before 16, 13 before 23, 16 before 17, 04 and 25 before 26, and 06 before 28. The others do not depend on each other. 07 needs 01 because it waits for the thread that 01 keeps from getting stuck.
 
 ## What to send with a report
 
-`last-game.log`. The lines that start with `[freeze]`, `[lost-device]`, `[kyty-table-texture]`, `[kyty-completion]`, `[kyty-metadata]`, `[kyty-write-back]` and `[present]` come from these patches. So do some of the lines that start with `[HACK]` and `[alias-import]`.
+`last-game.log`. The lines that start with `[freeze]`, `[lost-device]`, `[kyty-table-texture]`, `[kyty-completion]`, `[kyty-metadata]`, `[kyty-write-back]`, `[kyty-image-heap]`, `[kyty-labels]`, `[kyty-buffers]`, `[kyty-memory]`, `[buffer-gc]` and `[present]` come from these patches. So do some of the lines that start with `[HACK]` and `[alias-import]`.
+
+## A setting to try without these patches
+
+RC3 can leave out a draw or a compute job whose shader it cannot translate, and ignore registers it does not know, instead of ending the game. On Windows that is switched off. `KYTY_FALLBACKS=1` switches it on, and the log then has a `[HACK]` line for what was left out. In a test without the game it caught such stops in this build. Nobody has tried it in the game yet. Patch 32 makes it clean up behind itself. It is worth a try when the game closes and the log says `--- Error ---` or `--- Fatal Error ---` next to a shader.
 
 ## Sources
 
@@ -75,4 +98,5 @@ The renderer and these patches are under the [GPL-2.0](../../renderer/licenses/K
 - 16 follows [bd2c432774](https://github.com/simnJS/AnyPS5/commit/bd2c432774) by mjnhbg3 in simnJS/AnyPS5 and [07e1973](https://github.com/yumlevi/KytyPS5/commit/07e1973) by CarRamRod-963 in yumlevi/KytyPS5.
 - 17 follows [947905061](https://github.com/yumlevi/KytyPS5/commit/947905061) and [07e1973](https://github.com/yumlevi/KytyPS5/commit/07e1973), and 18 follows [186b065](https://github.com/yumlevi/KytyPS5/commit/186b065), all by CarRamRod-963.
 - 07, 09 and 12 are based on [3454723](https://github.com/yumlevi/KytyPS5/commit/3454723), [7433a8c](https://github.com/yumlevi/KytyPS5/commit/7433a8c) and [9d0b0a2](https://github.com/yumlevi/KytyPS5/commit/9d0b0a2) in the same project.
+- 21 follows [bb3d85345e](https://github.com/simnJS/AnyPS5/commit/bb3d85345e), [c555f316f6](https://github.com/simnJS/AnyPS5/commit/c555f316f6), [28a186918e](https://github.com/simnJS/AnyPS5/commit/28a186918e) and [093352ab0e](https://github.com/simnJS/AnyPS5/commit/093352ab0e), 22 follows [a33496d87e](https://github.com/simnJS/AnyPS5/commit/a33496d87e), all by Simon in simnJS/AnyPS5. 23 follows [1534655d24](https://github.com/simnJS/AnyPS5/commit/1534655d24) by Ryongen, 24 is [9f1a045661](https://github.com/simnJS/AnyPS5/commit/9f1a045661) by Celegans12 and 25 is [7fd679c816](https://github.com/simnJS/AnyPS5/commit/7fd679c816) by Jan Šlégl, all in the same project. 31 is [7e901e1546](https://github.com/simnJS/AnyPS5/commit/7e901e1546) by Simon, who took it from flo/kyty. For 26, that project's [c32d5369b7](https://github.com/simnJS/AnyPS5/commit/c32d5369b7) by slopgobblercobbler and [1ca1a55355](https://github.com/simnJS/AnyPS5/commit/1ca1a55355) by Simon showed the way; the limits are our own. 27 fixes the problem that [db3ced5077](https://github.com/simnJS/AnyPS5/commit/db3ced5077) by Simon describes, in another way. 28 is based on [76dd61ae48](https://github.com/simnJS/AnyPS5/commit/76dd61ae48) by ThiagoShade in the same project, 29 on [33610b9d09](https://github.com/simnJS/AnyPS5/commit/33610b9d09) and [1eea769add](https://github.com/simnJS/AnyPS5/commit/1eea769add) by Jan Šlégl.
 - The idea for 10 is from patch 0112 of [pcportastrobot](https://github.com/imnotsharingmyname/pcportastrobot). The idea for 14 is from [Regaliant](https://github.com/SulphurS16/Regaliant), which also pointed to the import problem behind 11 and 20. No code of theirs is used.

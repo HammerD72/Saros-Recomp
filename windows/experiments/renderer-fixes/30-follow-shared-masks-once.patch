@@ -1,0 +1,48 @@
+diff --git a/source/core/kyty/graphics/shader/recompiler/ir/passes/DeadCodeElimination.cpp b/source/core/kyty/graphics/shader/recompiler/ir/passes/DeadCodeElimination.cpp
+index 6e0a33e45458d871e447bb7c25edf02dde2dcbb6..5430a3846d5e2d2e9c184ad91bd5eb1e488376b4 100644
+--- a/source/core/kyty/graphics/shader/recompiler/ir/passes/DeadCodeElimination.cpp
++++ b/source/core/kyty/graphics/shader/recompiler/ir/passes/DeadCodeElimination.cpp
+@@ -296,7 +296,11 @@ struct Demand {
+ 	std::vector<const Inst*> conditions;
+ };
+ 
+-void AddConditions(Value condition, std::vector<const Inst*>& conditions) {
++// A mask after many tests is made of the mask before each of them, and that one is often reached twice at every step.
++// Following every path took 2^n steps: a pixel shader with forty tests in a row never got through. joined holds the
++// parts that were followed already.
++void AddConditions(Value condition, std::vector<const Inst*>& conditions,
++                   std::vector<const Inst*>& joined) {
+ 	condition = condition.Resolve();
+ 	if (condition.IsImmediate()) {
+ 		return;
+@@ -305,17 +309,24 @@ void AddConditions(Value condition, std::vector<const Inst*>& conditions) {
+ 	if (inst == nullptr) {
+ 		return;
+ 	}
+-	if (inst->GetOpcode() == ValueOpcode::LogicalAnd) {
+-		AddConditions(inst->Arg(0), conditions);
+-		AddConditions(inst->Arg(1), conditions);
++	const bool both  = inst->GetOpcode() == ValueOpcode::LogicalAnd;
++	auto&      known = both ? joined : conditions;
++	const auto found = std::ranges::lower_bound(known, inst);
++	if (found != known.end() && *found == inst) {
+ 		return;
+ 	}
+-	if (const auto found = std::ranges::lower_bound(conditions, inst);
+-	    found == conditions.end() || *found != inst) {
+-		conditions.insert(found, inst);
++	known.insert(found, inst);
++	if (both) {
++		AddConditions(inst->Arg(0), conditions, joined);
++		AddConditions(inst->Arg(1), conditions, joined);
+ 	}
+ }
+ 
++void AddConditions(Value condition, std::vector<const Inst*>& conditions) {
++	std::vector<const Inst*> joined;
++	AddConditions(condition, conditions, joined);
++}
++
+ }
+ 
+ uint32_t EliminateMaskedSelects(const BlockList& blocks) {

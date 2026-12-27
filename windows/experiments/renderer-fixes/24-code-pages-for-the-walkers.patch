@@ -1,0 +1,42 @@
+diff --git a/source/core/kyty/graphics/shader/recompiler/ir/passes/SrtWalker.cpp b/source/core/kyty/graphics/shader/recompiler/ir/passes/SrtWalker.cpp
+index 88094316f681a2d3e9d1522433b93369ad41c960..d739a365668ada662269cf31d4e8665b16aede7d 100644
+--- a/source/core/kyty/graphics/shader/recompiler/ir/passes/SrtWalker.cpp
++++ b/source/core/kyty/graphics/shader/recompiler/ir/passes/SrtWalker.cpp
+@@ -1746,9 +1746,36 @@ static void FindRefreshableSources(ResourcePlan& plan) {
+ 	}
+ }
+ 
++#if defined(_WIN32)
++// Xbyak takes the code's memory from the C runtime heap and makes those pages read and execute only.  They stay pages
++// of the heap.  In AnyPS5 one of them was found writable and not executable again while a game ran, and the next walk
++// ended in an access violation.  These pages belong to the code alone.
++class WalkerCodeAllocator final: public Xbyak::Allocator {
++public:
++	uint8_t* alloc(size_t size) override {
++		return static_cast<uint8_t*>(VirtualAlloc(nullptr, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
++	}
++	void free(uint8_t* code) override {
++		if (code != nullptr) {
++			VirtualFree(code, 0, MEM_RELEASE);
++		}
++	}
++};
++#endif
++
++static Xbyak::Allocator* WalkerCode() {
++#if defined(_WIN32)
++	// Never destroyed: a plan can outlive the objects of this file when the process ends.
++	static auto* const allocator = new WalkerCodeAllocator();
++	return allocator;
++#else
++	return nullptr;
++#endif
++}
++
+ void CompileSrtWalker(ResourcePlan& plan, std::span<const Value> values) {
+ 	if (values.empty()) FindRefreshableSources(plan);
+-	plan.srt_code = std::make_unique<Xbyak::CodeGenerator>(4096, Xbyak::AutoGrow);
++	plan.srt_code = std::make_unique<Xbyak::CodeGenerator>(4096, Xbyak::AutoGrow, WalkerCode());
+ 	WalkerCompiler(plan, *plan.srt_code).Compile(values);
+ }
+ 

@@ -1,0 +1,102 @@
+diff --git a/source/core/kyty/common/lruCache.h b/source/core/kyty/common/lruCache.h
+index b4a55b86f2064ce0774b9c27f57dccb1034ed38b..30c363b9c22e114604c7988d44c38bbd9ad367af 100644
+--- a/source/core/kyty/common/lruCache.h
++++ b/source/core/kyty/common/lruCache.h
+@@ -47,6 +47,8 @@ public:
+ 		}
+ 	}
+ 
++	[[nodiscard]] Tick TickOf(size_t id) const { return m_items[id].tick; }
++
+ 	void Free(size_t id) {
+ 		Detach(m_items[id]);
+ 		m_free.push_back(id);
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.cpp b/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.cpp
+index 30910834d48e2d35fb73e3817faaf219308e8178..340a7e06b0aca8a539719f0748ae818a670fe3fd 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.cpp
++++ b/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.cpp
+@@ -6688,8 +6688,14 @@ bool BufferCache::IsRegionCpuModified(uint64_t vaddr, uint64_t size) {
+ 	return m_memory_tracker.IsRegionCpuModified(vaddr, size);
+ }
+ 
++// Ages in rounds of the collector, of which there are about 65 to 120 a second. A buffer that shaders reach only by
++// address shows that it is in use when the use bits are collected, once in USE_SCAN_PERIOD + 1 rounds. It must not age
++// out in between. The collector of stale buffers touches it at StaleAge, so a longer age than that would keep it for good.
++static constexpr uint64_t StaleAge  = 2048;
++static constexpr uint64_t PinnedAge = 4 * uint64_t {BufferCache::USE_SCAN_PERIOD};
++static_assert(PinnedAge < StaleAge);
++
+ void BufferCache::CollectStaleBuffers(uint64_t tick) {
+-	static constexpr uint64_t StaleAge      = 2048;
+ 	static constexpr uint64_t StalePeriod   = 8;
+ 	static constexpr size_t   StaleVisitMax = 64;
+ 	static constexpr size_t   StaleFreeMax  = 16;
+@@ -7724,8 +7730,13 @@ void BufferCache::RunGarbageCollector() {
+ 
+ 	std::vector<BufferId> dirty_buffers;
+ 	size_t                retire_count = 0;
++	size_t                kept_count   = 0;
+ 	m_lru_cache.ForEachItemBelow(tick - age, [&](BufferId id) {
+ 		auto& buffer = m_slot_buffers[id];
++		if (buffer.device_address_pinned && m_lru_cache.TickOf(buffer.lru_id) + PinnedAge > tick) {
++			kept_count++;
++			return false;
++		}
+ 		if (HasActiveReadbackTicket(buffer.CpuAddress(), buffer.Size())) {
+ 			WaitActiveReadbackTickets(buffer.CpuAddress(), buffer.Size());
+ 		}
+@@ -7750,6 +7761,13 @@ void BufferCache::RunGarbageCollector() {
+ 		}
+ 		return ++retire_count == limit;
+ 	});
++	// Shows that the memory is short, and what would have been released too early: at the 1st, 2nd, 4th, 8th ... time.
++	if (kept_count != 0 && std::has_single_bit(++m_pinned_kept_rounds)) {
++		::Log::WriteToConsoleAndLog(fmt::format(
++		    "[kyty-buffers] graphics memory is short ({} MiB used, buffers are released from {} MiB): {} buffers that shaders "
++		    "reach by address were kept (round {} with such buffers)\n",
++		    m_total_used_memory / MiB, m_trigger_gc_memory / MiB, kept_count, m_pinned_kept_rounds));
++	}
+ 	if (dirty_buffers.empty()) {
+ 		return;
+ 	}
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.h b/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.h
+index fe89bdc428af6e7a2ad235ac8912a6fe006aa135..80d21e26e1d5bc0cc4f4ec1e5fc43278589976fc 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.h
++++ b/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.h
+@@ -70,6 +70,10 @@ public:
+ 	static constexpr uint32_t HACK_MARK_ORACLE_WAVES      = HACK_MARK_GUEST_RAYS + 5;
+ 	static_assert(HACK_MARK_ORACLE_WAVES < HACK_MARK_DWORDS);
+ 
++	// The use bits, which show what shaders read by address, are collected at most once in this many rounds of the
++	// garbage collector plus one.
++	static constexpr uint32_t USE_SCAN_PERIOD = 256;
++
+ 	static constexpr uint32_t HackMarkEntry(uint64_t shader_hash) {
+ 		return (static_cast<uint32_t>(shader_hash) ^ static_cast<uint32_t>(shader_hash >> 32u)) %
+ 		       HACK_MARK_ENTRIES;
+@@ -892,6 +896,7 @@ private:
+ 	uint64_t m_trigger_gc_memory  = 1ull * 1024 * 1024 * 1024;
+ 	uint64_t m_critical_gc_memory = 2ull * 1024 * 1024 * 1024;
+ 	uint64_t m_gc_tick            = 0;
++	uint64_t m_pinned_kept_rounds = 0; // rounds in which short memory would have taken a buffer shaders reach by address
+ 	void                                       NoteBufferRegions(const Buffer& buffer, bool insert);
+ 	void                                       GrowRegionTables(uint64_t region);
+ 	std::vector<uint32_t>                      m_region_buffer_count;
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/renderContext.cpp b/source/core/kyty/graphics/host_gpu/renderer/renderContext.cpp
+index d3e91e0c3a29a88a9b2571f63afc116e378d0b26..9f8a3b89342e890a25fdb2ec63c811acaa621d1a 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/renderContext.cpp
++++ b/source/core/kyty/graphics/host_gpu/renderer/renderContext.cpp
+@@ -1720,12 +1720,11 @@ void RenderContext::RunGarbageCollector() {
+ 		m_buffer_cache.ProcessFaultBuffer();
+ 	}
+ 	m_image_heap.RunGarbageCollector();
+-	constexpr uint32_t UseScanPeriod = 256;
+ 	if (m_use_scan_countdown != 0) {
+ 		m_use_scan_countdown--;
+ 	} else if (m_use_scan_pending) {
+ 		m_use_scan_pending   = false;
+-		m_use_scan_countdown = UseScanPeriod;
++		m_use_scan_countdown = BufferCache::USE_SCAN_PERIOD;
+ 		m_buffer_cache.ProcessUseBuffer();
+ 	}
+ 	if (m_indirect_write_tables.TakePendingWrites()) {
