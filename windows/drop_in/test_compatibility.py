@@ -9,11 +9,12 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from drop_in import ingame_menu, controls_dialog, pc_display, pc_settings, play, prompt_icons
+from drop_in import ingame_menu, controls_dialog, pc_display, pc_settings, play, prepare_shaders, prompt_icons
 import recompile_guest as guest
 
 
@@ -618,6 +619,78 @@ with mounted_archive(*map(Path, sys.argv[2:])):
         kit = merge_lists.read(play.HERE / "pipelines" / "PPSA07631_01.000.000.kpm")
         self.assertEqual(merge_lists.merge(kit, [kit]), kit)
 
+    def test_shaders_are_prepared_once_and_a_failure_never_stops_the_launch(self):
+        renderer = r"""
+import json, os, sys, threading, time
+play = sys.argv[1]
+mode = open(play + "/mode").read()
+with open(play + "/starts", "a") as starts:
+    starts.write("x")
+
+def stop():
+    while os.read(0, 1):
+        pass
+    if mode != "stuck":
+        os.write(1, b"saved the rest\n")
+        os._exit(1)
+
+threading.Thread(target=stop, daemon=True).start()
+while mode in ("silent", "stuck"):
+    time.sleep(0.1)
+for done in range(0, 41, 10):
+    progress = dict(shaders=30, shaders_done=min(done, 30), shaders_without_code=0, pipelines=10,
+                    pipelines_done=max(done - 30, 0), failed=0, video_memory_mib=1, seconds=1.0)
+    os.write(1, b"half a line of the renderer @@prepare " + json.dumps(progress).encode() + b"\n")
+    if mode == "crash" and done == 20:
+        os._exit(3)
+open(play + "/_PipelineCache/PPSA07631.bin", "w").close()
+"""
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "assets/pipelines").mkdir(parents=True)
+            (root / "libs").mkdir()
+            (root / "libs/kyty_gpu.prx").write_bytes(b"an older renderer")
+            shaders = root / "assets/pipelines/PPSA07631_01.000.000.kpm"
+            shaders.write_bytes(b"list 1")
+            (root / "renderer.py").write_text(renderer, encoding="utf-8")
+            said = []
+
+            def prepare(mode, skip=None, setting="1"):
+                (root / "mode").write_text(mode)
+                (root / "starts").write_text("")
+                said.clear()
+                environment = dict(os.environ, KYTY_PIPELINE_MANIFEST=setting)
+                ready = prepare_shaders.prepare(root, environment, "PPSA07631_01.000.000", root / "log.txt",
+                                                lambda text, share: said.append((share, text)), skip)
+                return ready, len((root / "starts").read_text())
+
+            def soon():
+                end = time.monotonic() + 0.5
+                return lambda: time.monotonic() > end
+
+            with patch.object(prepare_shaders, "__file__", str(root / "renderer.py")), patch("builtins.print"):
+                self.assertEqual(prepare("good"), (False, 0))
+                self.assertEqual(said, [])
+                (root / "libs/kyty_gpu.prx").write_bytes(b"renderer 1 with KytyPrepareShaders")
+                self.assertEqual(prepare("good", setting="0"), (False, 0))  # the lists are switched off
+                self.assertEqual([prepare("crash") for _ in range(3)], [(False, 1), (False, 1), (False, 0)])
+                (root / "libs/kyty_gpu.prx").write_bytes(b"renderer 2 with KytyPrepareShaders")
+                self.assertEqual([prepare("good"), said[-1][0]], [(True, 1), 1.0])
+                self.assertNotIn("@@prepare", (root / "log.txt").read_text())
+                self.assertEqual(prepare("good"), (True, 0))  # nothing is left to do
+                shaders.write_bytes(b"list 2")
+                self.assertEqual(prepare("good"), (True, 1))
+                (root / "_PipelineCache/PPSA07631.bin").unlink()
+                self.assertEqual(prepare("good"), (True, 1))
+                shaders.write_bytes(b"list 3")
+                for _ in range(3):  # to skip it is no failure: the next start goes on
+                    self.assertEqual(prepare("silent", soon()), (False, 1))
+                    self.assertIn("saved the rest", (root / "log.txt").read_text())
+                with patch.object(prepare_shaders, "SAVE_LIMIT", 1):
+                    self.assertEqual(prepare("stuck", soon()), (False, 1))
+                    with patch.object(prepare_shaders, "QUIET_LIMIT", 0.5):
+                        self.assertEqual(prepare("stuck"), (False, 1))
+
     def test_supported_versions_and_recomplauncher_manifest_consistency(self):
         self.assertIn("01.000.000", play.SUPPORTED_VERSIONS)
         self.assertIn("01.005.002", play.SUPPORTED_VERSIONS)
@@ -783,6 +856,9 @@ with mounted_archive(*map(Path, sys.argv[2:])):
                 self.assertEqual(play.run(args), 0)
                 self.assertEqual(captured_launch["display_mode"], "borderless")
                 self.assertTrue(captured_launch["disable_native_1440p"])
+                with patch.object(play.prepare_shaders, "prepare") as prepare:
+                    self.assertTrue(captured_launch["before_start"]({}))  # there is no list for this version
+                    prepare.assert_not_called()
                 env_out = captured_launch["env_overrides"]
                 self.assertEqual(env_out["ANYPS5_LANGUAGE"], "2")
                 self.assertEqual(env_out["ANYPS5_MOUSE_PAD"], "0")  # RECOMPLAUNCHER_PAD=playstation default
@@ -792,6 +868,28 @@ with mounted_archive(*map(Path, sys.argv[2:])):
                 self.assertIn(str(workspace / "cache"), env_out["ANYPS5_SHADER_CACHE_DIR"])
                 self.assertIn(str(workspace / "cache"), env_out["__GL_SHADER_DISK_CACHE_PATH"])
                 self.assertEqual(env_out["__GL_SHADER_DISK_CACHE_SIZE"], "4294967296")
+
+                # 01.000 has a list. Once its shaders are prepared, and only then, the game takes them when it needs them.
+                (game / "sce_sys" / "param.json").write_text(
+                    json.dumps({"titleId": "PPSA07631", "contentVersion": "01.000.000"}), encoding="utf-8")
+                args.workspace = root / "recompdata-01000"
+                self.assertEqual(play.run(args), 0)
+                for ready in (False, True):
+                    environment = {}
+                    with patch.object(play.prepare_shaders, "prepare", return_value=ready):
+                        self.assertTrue(captured_launch["before_start"](environment))
+                    self.assertEqual(environment, {"KYTY_LIST_PREPARED": "1"} if ready else {})
+
+                # The longer list is only for a renderer that can prepare it, and not when the player leaves that step out.
+                lists = {name: (play.HERE / "pipelines" / name / "PPSA07631_01.000.000.kpm").read_bytes() for name in ("", "long")}
+                staged = args.workspace / "play" / "assets" / "pipelines" / "PPSA07631_01.000.000.kpm"
+                self.assertEqual(staged.read_bytes(), lists[""])
+                (args.workspace / "play" / "libs" / "kyty_gpu.prx").write_bytes(b"renderer with KytyPrepareShaders")
+                for args.no_shader_preparation, name in ((False, "long"), (True, ""), (False, "long")):
+                    self.assertEqual(play.run(args), 0)
+                    self.assertEqual(staged.read_bytes(), lists[name])
+                order = (args.workspace / "play" / "_PipelineCache" / "PPSA07631_01.000.000.use").read_bytes()
+                self.assertTrue(order.startswith(b"# kyty shader use order v1\nS\n"))  # the renderer knows only this line ending
 
             # Verify run_milestone preserves user-provided ANYPS5_LANGUAGE from os.environ when not overridden.
             seen_env = {}

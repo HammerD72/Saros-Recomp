@@ -23,7 +23,7 @@ WINDOWS = HERE.parent
 KIT = WINDOWS.parent
 TOOLS = KIT / "tools"
 sys.path.insert(0, str(WINDOWS))
-from drop_in import pc_display, pc_settings
+from drop_in import pc_display, pc_settings, prepare_shaders
 import build_display_profile
 from drop_in.archive_view import mounted_archive
 from recompile_guest import guest_manifest
@@ -608,7 +608,7 @@ def run_game(args, source, game, workspace, in_place):
         paks.mkdir(parents=True, exist_ok=True)
         stage_assets(game, play / "app0", in_place, low, size)
         if optimized and is_01000:
-            pipeline_list = HERE / "pipelines" / (TITLE + "_" + VERSION + ".kpm")
+            pipeline_list = shader_list(play, args)
             write_changed(play / "assets" / "pipelines" / pipeline_list.name, pipeline_list.read_bytes())
         controls = play / "anyps5-input.ini"
         if not controls.exists():
@@ -652,7 +652,7 @@ def run_game(args, source, game, workspace, in_place):
             "canonical_title_sha256": canonical_title_sha,
         })
     if optimized and is_01000:
-        pipeline_list = HERE / "pipelines" / (TITLE + "_" + VERSION + ".kpm")
+        pipeline_list = shader_list(play, args)
         write_changed(play / "assets" / "pipelines" / pipeline_list.name, pipeline_list.read_bytes())
     controls = play / "anyps5-input.ini"
     if not controls.exists():
@@ -671,8 +671,9 @@ def run_game(args, source, game, workspace, in_place):
         else:
             print(f"Saros is ready in {play}", flush=True)
         return 0
-    print("Starting Saros. First launch may take several minutes to compile shaders.", flush=True)
-    print("On the first-run screens, hold Enter or the controller confirm button to continue.", flush=True)
+    if not getattr(args, "prepare_shaders", False):
+        print("Starting Saros. First launch may take several minutes to compile shaders.", flush=True)
+        print("On the first-run screens, hold Enter or the controller confirm button to continue.", flush=True)
     environment = dict(runtime.get("environment", {}))
     if optimized:
         environment.update(read_json(HERE / "performance-environment.json"))
@@ -725,8 +726,27 @@ def run_game(args, source, game, workspace, in_place):
     if "__GL_SHADER_DISK_CACHE_SIZE" not in os.environ:
         environment["__GL_SHADER_DISK_CACHE_SIZE"] = "4294967296"
     if optimized and is_01000:
-        provide_shader_code(game / PAKS, play, HERE / "pipelines" / (TITLE + "_" + VERSION + ".kpm"))
+        pipeline_list = shader_list(play, args)
+        provide_shader_code(game / PAKS, play, pipeline_list)
+        # The renderer builds the shaders in this order, and keeps the file up to date while the game runs.
+        use_order = play / "_PipelineCache" / (pipeline_list.stem + ".use")
+        if pipeline_list.with_suffix(".use").is_file() and not use_order.exists():
+            use_order.parent.mkdir(exist_ok=True)
+            use_order.write_bytes(pipeline_list.with_suffix(".use").read_bytes().replace(b"\r\n", b"\n"))  # it reads nothing else
     prefetch_startup_files(play)
+    only_shaders = getattr(args, "prepare_shaders", False)
+
+    def before_start(final_environment):
+        if optimized and is_01000 and not getattr(args, "no_shader_preparation", False):
+            ready = prepare_shaders.prepare(
+                play, final_environment, TITLE + "_" + VERSION, workspace / "last-shader-preparation.log",
+                (lambda text, share: emit_progress(True, share, text)) if recomp_launcher else None,
+                None if recomp_launcher or only_shaders or not sys.stdin or not sys.stdin.isatty()
+                else prepare_shaders.space_pressed)
+            if ready:  # The driver has all of them now, so the game takes each one when it needs it. That saves memory.
+                final_environment["KYTY_LIST_PREPARED"] = "1"
+        return not only_shaders
+
     watcher = None
     closed = None
     channel = None
@@ -741,7 +761,8 @@ def run_game(args, source, game, workspace, in_place):
         with (workspace / "last-game.log").open("w", encoding="utf-8") as log:
             status = launch(play, "native-upload-scatter", env_overrides=environment, display_mode=mode, low=low, output=log,
                             disable_native_1440p=not is_reference_01000,
-                            group_overrides=groups, video_overrides=pc_settings.applied(chosen, "video"), size=size)
+                            group_overrides=groups, video_overrides=pc_settings.applied(chosen, "video"), size=size,
+                            before_start=before_start)
     finally:
         if closed is not None:
             closed.set()
@@ -752,6 +773,14 @@ def run_game(args, source, game, workspace, in_place):
     if status:
         raise RuntimeError(f"Saros exited with code 0x{status & 0xffffffff:08x}. See {workspace / 'last-game.log'}")
     return 0
+
+
+def shader_list(play, args):
+    """The list of 01.000 for this installation. The longer one needs a renderer that can build it before the game starts."""
+    longer = HERE / "pipelines" / "long" / (TITLE + "_" + VERSION + ".kpm")
+    if longer.is_file() and prepare_shaders.available(play) and not getattr(args, "no_shader_preparation", False):
+        return longer
+    return HERE / "pipelines" / longer.name
 
 
 def provide_shader_code(paks, play, pipeline_list):
@@ -878,6 +907,10 @@ if __name__ == "__main__":
                          help="Use the selected preset's window size")
     parser.add_argument("--preset", choices=(*pc_display.PRESETS, "desktop"), help="Override display.ini for this launch")
     parser.add_argument("--profile", choices=PROFILES, help="Choose the gameplay profile for this launch")
+    parser.add_argument("--prepare-shaders", action="store_true",
+                        help="Build the shaders on the kit's list now, without starting the game")
+    parser.add_argument("--no-shader-preparation", action="store_true",
+                        help="Start the game at once and build the shaders while it runs")
     parser.add_argument("--aim", choices=("mouse", "controller"), help="Choose the camera input")
     parser.add_argument("--in-place", action="store_true", help="Link original game files across drives (automatic for .zar)")
     parser.add_argument("--workspace", "--build-dir", type=Path, help="Use a separate installation folder")

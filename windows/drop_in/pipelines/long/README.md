@@ -1,0 +1,7 @@
+# The longer list
+
+4,019 shaders and 1,236 graphics pipelines of version 01.000.000. The launcher uses it when the renderer can [build it before the game starts](../../../experiments/prepare-shaders/README.md).
+
+Most of it comes from the list that the players of [yumlevi/KytyPS5](https://github.com/yumlevi/KytyPS5) (GPL-2.0) recorded, converted for the kit's renderer. The rest is the kit's own list and what our test runs added. The `.use` file holds the order in which the game needs the shaders.
+
+Both files hold hashes and draw settings, no code from the game.

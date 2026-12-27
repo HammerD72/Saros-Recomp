@@ -1,0 +1,554 @@
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/pipeline/descriptorHeap.cpp b/source/core/kyty/graphics/host_gpu/renderer/pipeline/descriptorHeap.cpp
+index b1b39a6..e3cf895 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/pipeline/descriptorHeap.cpp
++++ b/source/core/kyty/graphics/host_gpu/renderer/pipeline/descriptorHeap.cpp
+@@ -66,20 +66,24 @@ void DescriptorHeap::RegisterLayout(vk::DescriptorSetLayout
+ 	g_layout_sizes[layout] = std::move(sizes);
+ }
+ 
+-DescriptorHeap::DescriptorHeap(GraphicContext& graphics, MasterSemaphore& master_semaphore)
+-    : m_graphics(graphics), m_master_semaphore(master_semaphore) {
+-	CreateDescriptorPool(DescriptorPoolSizes);
+-	if (m_graphics.ray_query_enabled && m_graphics.driver_id == vk::DriverId::eAmdProprietary) {
++void DescriptorHeap::CreateRayQueryLayout(GraphicContext& graphics) {
++	if (graphics.ray_query_enabled && graphics.driver_id == vk::DriverId::eAmdProprietary) {
+ 		const vk::DescriptorSetLayoutBinding binding {
+ 		    0u, vk::DescriptorType::eAccelerationStructureKHR, 1u, vk::ShaderStageFlagBits::eAll, nullptr};
+ 		vk::DescriptorSetLayoutCreateInfo layout_info {};
+ 		layout_info.bindingCount = 1;
+ 		layout_info.pBindings    = &binding;
+-		EXIT_IF(m_graphics.device.createDescriptorSetLayout(&layout_info, nullptr, &m_graphics.ray_query_layout) !=
++		EXIT_IF(graphics.device.createDescriptorSetLayout(&layout_info, nullptr, &graphics.ray_query_layout) !=
+ 		        vk::Result::eSuccess);
+ 	}
+ }
+ 
++DescriptorHeap::DescriptorHeap(GraphicContext& graphics, MasterSemaphore& master_semaphore)
++    : m_graphics(graphics), m_master_semaphore(master_semaphore) {
++	CreateDescriptorPool(DescriptorPoolSizes);
++	CreateRayQueryLayout(m_graphics);
++}
++
+ DescriptorHeap::~DescriptorHeap() {
+ 	if (m_graphics.ray_query_layout) {
+ 		m_graphics.device.destroyDescriptorSetLayout(m_graphics.ray_query_layout, nullptr);
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/pipeline/descriptorHeap.h b/source/core/kyty/graphics/host_gpu/renderer/pipeline/descriptorHeap.h
+index 6497902..093a7cf 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/pipeline/descriptorHeap.h
++++ b/source/core/kyty/graphics/host_gpu/renderer/pipeline/descriptorHeap.h
+@@ -24,6 +24,8 @@ public:
+ 	[[nodiscard]] vk::DescriptorSet Commit(vk::DescriptorSetLayout layout);
+ 	[[nodiscard]] vk::DescriptorSet CommitPersistent(vk::DescriptorSetLayout layout);
+ 
++	// AMD's driver needs the layout of the ray tracing scene before the first pipeline that uses it.
++	static void CreateRayQueryLayout(GraphicContext& graphics);
+ 	static void RegisterLayout(vk::DescriptorSetLayout                         layout,
+ 	                           std::span<const vk::DescriptorSetLayoutBinding> bindings);
+ 
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp b/source/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
+index 8bfefb9..634a2de 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
++++ b/source/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
+@@ -2260,7 +2260,7 @@ void PipelineCache::Save() {
+ 	}
+ }
+ 
+-void PipelineCache::CheckpointAtProcessExit() {
++void PipelineCache::CheckpointAtProcessExit(std::chrono::seconds patience) {
+ 	if (m_driver_cache == nullptr || m_driver_cache_path.empty()) {
+ 		return;
+ 	}
+@@ -2278,8 +2278,9 @@ void PipelineCache::CheckpointAtProcessExit() {
+ 			done.set_value();
+ 		});
+ 	}
+-	if (finished.wait_for(std::chrono::seconds(2)) != std::future_status::ready) {
+-		PipelineCacheLog("Vulkan pipeline cache: exit checkpoint still pending after 2 s");
++	if (finished.wait_for(patience) != std::future_status::ready) {
++		PipelineCacheLog("Vulkan pipeline cache: exit checkpoint still pending after {} s",
++		                 patience.count());
+ 	}
+ }
+ 
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineCache.h b/source/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineCache.h
+index 379dda9..05379d8 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineCache.h
++++ b/source/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineCache.h
+@@ -373,6 +373,11 @@ struct DrawRenderState {
+ 	}
+ };
+ 
++// KYTY_LIST_PREPARED=1: everything on the title's lists was built before this start (KytyPrepare.h), so the driver has it
++// in its cache. A pipeline is then taken from there when something uses it, and not all of them at the start: the driver
++// needs more than half a megabyte of memory for each one that exists.
++[[nodiscard]] bool PipelineListPrepared();
++
+ class ShaderStoreWriter {
+ public:
+ 	ShaderStoreWriter();
+@@ -415,7 +420,7 @@ public:
+ 	~PipelineCache();
+ 	KYTY_CLASS_NO_COPY(PipelineCache);
+ 	void Save();
+-	void CheckpointAtProcessExit();
++	void CheckpointAtProcessExit(std::chrono::seconds patience = std::chrono::seconds(2));
+ 
+ 	struct Pipeline {
+ 		vk::PipelineLayout      pipeline_layout       = nullptr;
+@@ -501,6 +506,20 @@ public:
+ 		return m_pipeline_waiting;
+ 	}
+ 
++	// For a process that only prepares the shaders of the title's lists, before the game starts (KytyShim/src/Prepare.cpp).
++	struct ListProgress {
++		uint32_t shaders              = 0;
++		uint32_t shaders_done         = 0;
++		uint32_t shaders_without_code = 0;
++		uint32_t pipelines            = 0;
++		uint32_t pipelines_done       = 0;
++		uint32_t failed               = 0;
++		bool     finished             = false;
++	};
++	[[nodiscard]] ListProgress GetListProgress() const;
++	// Called before the constructor. The kit's list is in this folder, and nothing of the game is read.
++	static void PrepareListsOnly(const std::filesystem::path& folder);
++
+ 	enum class TableStatus : uint8_t {
+ 		Ready,
+ 		Pending,
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineManifest.cpp b/source/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineManifest.cpp
+index 8f510e2..33d2a7d 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineManifest.cpp
++++ b/source/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineManifest.cpp
+@@ -1492,6 +1492,7 @@ struct PipelineCache::ManifestState {
+ 	std::vector<uint8_t>               missing_code;
+ 	std::vector<const ShaderModule*>   modules;
+ 	std::vector<uint8_t>               module_failed;
++	std::vector<uint8_t>               module_built;
+ 	std::vector<std::vector<uint32_t>> module_pipelines;
+ 	std::vector<uint8_t>               missing_modules;
+ 	std::vector<uint32_t>              module_rank;
+@@ -1753,6 +1754,31 @@ const ShaderModule* PipelineCache::FindCompiledModule(
+ 	return nullptr;
+ }
+ 
++static std::filesystem::path g_prepared_lists;
++
++void PipelineCache::PrepareListsOnly(const std::filesystem::path& folder) {
++	g_prepared_lists = folder;
++}
++
++bool PipelineListPrepared() {
++	static const bool prepared = [] {
++		const char* value = std::getenv("KYTY_LIST_PREPARED");
++		return value != nullptr && std::string_view(value) == "1";
++	}();
++	return prepared && g_prepared_lists.empty();
++}
++
++static size_t ManifestThreads() {
++	if (g_prepared_lists.empty()) {
++		return Common::ParallelThreads();
++	}
++	// No game runs beside a preparation: it may take more of the processor. The workers run at low priority.
++	if (const char* value = std::getenv("KYTY_PREPARE_THREADS"); value != nullptr) {
++		return std::clamp(std::strtoul(value, nullptr, 10), 1ul, 64ul);
++	}
++	return Common::ParallelThreads();
++}
++
+ void PipelineCache::OpenManifest() {
+ 	const bool warm   = Config::PipelineManifestEnabled();
+ 	const bool record = Config::PipelineManifestRecord() || warm;
+@@ -1767,7 +1793,10 @@ void PipelineCache::OpenManifest() {
+ 	OpenUseOrder(std::filesystem::path("_PipelineCache") / (stem + ".use"));
+ 	std::vector<std::filesystem::path> folders;
+ 	std::filesystem::path              assets;
+-	if (const char* base = SDL_GetBasePath(); base != nullptr) {
++	if (!g_prepared_lists.empty()) {
++		assets = g_prepared_lists;
++		folders.push_back(assets);
++	} else if (const char* base = SDL_GetBasePath(); base != nullptr) {
+ 		assets = Common::PathFromUtf8(base) / "assets" / "pipelines";
+ 		folders.push_back(assets);
+ 	}
+@@ -1929,7 +1958,7 @@ void PipelineCache::OpenManifest() {
+ 	} else {
+ 		AddManifestRecords(all);
+ 	}
+-	for (size_t i = 0; i < Common::ParallelThreads(); i++) {
++	for (size_t i = 0; i < ManifestThreads(); i++) {
+ 		state.threads.emplace_back([this](const std::stop_token& stop) { ManifestWorker(stop); });
+ 	}
+ 	state.code_path   = folders.back() / (stem + ".code");
+@@ -2007,6 +2036,7 @@ std::pair<uint32_t, uint32_t> PipelineCache::AddManifestRecords(PipelineManifest
+ 			state.module_rank.push_back(UseRank(module.ProgramHash()));
+ 			state.modules.push_back(nullptr);
+ 			state.module_failed.push_back(0);
++			state.module_built.push_back(0);
+ 			state.module_pipelines.emplace_back();
+ 			for (const auto hash: {module.code_hash, module.back_hash}) {
+ 				if (hash == 0) continue;
+@@ -3678,8 +3708,11 @@ void PipelineCache::CodeStoreThread(const std::stop_token& stop) {
+ 		std::ranges::sort(hashes);
+ 		return hashes;
+ 	};
+-	if (const auto still = missing();
+-	    std::ranges::any_of(still, [&](uint64_t hash) { return !not_in_files.contains(hash); })) {
++	if (const auto still = missing(); !g_prepared_lists.empty()) {
++		ManifestLog("[ShaderScan] game files: not searched by the preparation ({} of the {} shaders the manifest "
++		            "lists are missing)",
++		            still.size(), listed_code());
++	} else if (std::ranges::any_of(still, [&](uint64_t hash) { return !not_in_files.contains(hash); })) {
+ 		if (ScanGameFiles(stop, append) && !stop.stop_requested()) {
+ 			std::vector<uint32_t> words {ScanMark, ScanVersion};
+ 			for (const auto hash: missing()) {
+@@ -3820,7 +3853,8 @@ void PipelineCache::BuildManifestModule(uint32_t index, std::span<const uint32_t
+ 
+ 	const auto finish = [&](const ShaderModule* module, bool built) {
+ 		if (guest_traversal) {
+-			if (module != nullptr && module->info.stage == ShaderType::Compute) {
++			if (module != nullptr && module->info.stage == ShaderType::Compute &&
++			    (built || !PipelineListPrepared())) {
+ 				CreateManifestComputePipeline(*module, built ? spirv : std::vector<uint32_t> {},
+ 				                              record.from_assets);
+ 			}
+@@ -3840,6 +3874,7 @@ void PipelineCache::BuildManifestModule(uint32_t index, std::span<const uint32_t
+ 				state.failed++;
+ 			} else {
+ 				(built ? state.built : state.found)++;
++				state.module_built[index] = built ? 1 : 0;
+ 				state.build_ns += built ? elapsed : 0u;
+ 				if (built) {
+ 					state.module_time.Add(static_cast<double>(elapsed) / 1e9);
+@@ -3870,7 +3905,8 @@ void PipelineCache::BuildManifestModule(uint32_t index, std::span<const uint32_t
+ 			}
+ 		}
+ 		state.available.notify_all();
+-		if (module != nullptr && module->info.stage == ShaderType::Compute) {
++		if (module != nullptr && module->info.stage == ShaderType::Compute &&
++		    (built || !PipelineListPrepared())) {
+ 			CreateManifestComputePipeline(*module, built ? spirv : std::vector<uint32_t> {},
+ 			                              record.from_assets);
+ 		}
+@@ -3953,12 +3989,14 @@ void PipelineCache::CreateManifestPipeline(uint32_t index) {
+ 		std::scoped_lock lock(state.mutex);
+ 		return state.warm_pipelines[index];
+ 	}();
+-	auto key = record.key;
++	auto key      = record.key;
++	bool prepared = PipelineListPrepared();
+ 	{
+ 		std::scoped_lock lock(state.mutex);
+ 		for (size_t i = 0; i < stages.size(); i++) {
+ 			if (record.stages[i] != ManifestPipeline::NoStage) {
+ 				stages[i] = state.modules[record.stages[i]];
++				prepared  = prepared && state.module_built[record.stages[i]] == 0;
+ 			}
+ 		}
+ 	}
+@@ -3971,6 +4009,11 @@ void PipelineCache::CreateManifestPipeline(uint32_t index) {
+ 		state.pipelines_failed++;
+ 		return;
+ 	}
++	if (prepared) {
++		std::scoped_lock lock(state.mutex);
++		state.pipelines_known++;
++		return;
++	}
+ 	UsePairedStages(stages);
+ 	for (size_t i = 0; i < stages.size(); i++) {
+ 		key.stage_ids[i] = stages[i] != nullptr ? stages[i]->id : 0u;
+@@ -4082,6 +4125,27 @@ PipelineCache::ManifestBacklog PipelineCache::GetManifestBacklog() const {
+ 	return backlog;
+ }
+ 
++PipelineCache::ListProgress PipelineCache::GetListProgress() const {
++	ListProgress progress;
++	if (m_manifest == nullptr) {
++		progress.finished = true;
++		return progress;
++	}
++	auto&            state = *m_manifest;
++	std::scoped_lock lock(state.mutex);
++	progress.shaders        = static_cast<uint32_t>(state.warm_modules.size());
++	progress.shaders_done   = state.built + state.found + state.failed;
++	progress.pipelines      = static_cast<uint32_t>(state.warm_pipelines.size());
++	progress.pipelines_done = state.pipelines + state.pipelines_known + state.pipelines_failed;
++	progress.failed         = state.failed + state.pipelines_failed;
++	for (const auto missing: state.missing_code) {
++		progress.shaders_without_code += missing != 0 ? 1u : 0u;
++	}
++	progress.finished = !state.scanning.load(std::memory_order_acquire) && state.module_jobs.empty() &&
++	                    state.pipeline_jobs.empty() && state.running == 0;
++	return progress;
++}
++
+ void PipelineCache::ManifestProgress(bool force) {
+ 	auto&            state = *m_manifest;
+ 	std::scoped_lock lock(state.mutex);
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineSerialization.cpp b/source/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineSerialization.cpp
+index e6d0407..b931e47 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineSerialization.cpp
++++ b/source/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineSerialization.cpp
+@@ -278,7 +278,7 @@ void PipelineCache::WarmUp(const std::filesystem::path& path) {
+ 		});
+ 	}
+ 	for (const auto* module: modules | std::views::values) {
+-		if (module != nullptr && module->info.stage == ShaderType::Compute) {
++		if (module != nullptr && module->info.stage == ShaderType::Compute && !PipelineListPrepared()) {
+ 			module->pipeline_requested = true;
+ 			jobs.emplace_back([this, module, &pipeline = m_compute_pipelines[module->id]](vk::PipelineCache cache) {
+ 				CreatePipelineInternal(m_graphics, pipeline, *module, cache);
+diff --git a/source/core/kyty/graphics/presentation/window/vulkanWindow.cpp b/source/core/kyty/graphics/presentation/window/vulkanWindow.cpp
+index f3632f9..6f7c1f7 100644
+--- a/source/core/kyty/graphics/presentation/window/vulkanWindow.cpp
++++ b/source/core/kyty/graphics/presentation/window/vulkanWindow.cpp
+@@ -1244,14 +1244,28 @@ bool CreateHeadlessVulkan(GraphicContext& graphics, const VulkanDeviceIdentity*
+ 	    "vkEnumeratePhysicalDevices", [&](uint32_t* count, vk::PhysicalDevice* values) {
+ 		    return graphics.instance.enumeratePhysicalDevices(count, values);
+ 	    });
++#if defined(ANYPS5_KYTY)
++	if (identity == nullptr) {
++		// The same choice as for the game's window, or the caches would be for another GPU.
++		std::string rejected;
++		VulkanFindPhysicalDevice(graphics.instance, nullptr, RequiredDeviceExtensions(), graphics.physical_device,
++		                         graphics.queue_family, rejected);
++		if (graphics.physical_device == nullptr) {
++			error = "no suitable GPU:" + rejected;
++			return false;
++		}
++	}
++#endif
+ 	for (const auto& device: devices) {
+ 		vk::PhysicalDeviceProperties properties {};
+ 		device.getProperties(&properties);
+ 		if (identity == nullptr) {
++#if !defined(ANYPS5_KYTY)
+ 			if (graphics.physical_device == nullptr ||
+ 			    properties.deviceType == vk::PhysicalDeviceType::eDiscreteGpu) {
+ 				graphics.physical_device = device;
+ 			}
++#endif
+ 			continue;
+ 		}
+ 		if (properties.vendorID == identity->vendor_id && properties.deviceID == identity->device_id &&
+@@ -1268,7 +1282,7 @@ bool CreateHeadlessVulkan(GraphicContext& graphics, const VulkanDeviceIdentity*
+ 	}
+ 	if (identity != nullptr) {
+ 		graphics.queue_family = identity->queue_family;
+-	} else {
++	} else if (graphics.queue_family == static_cast<uint32_t>(-1)) {
+ 		const auto families = graphics.physical_device.getQueueFamilyProperties();
+ 		const auto required = vk::QueueFlagBits::eGraphics | vk::QueueFlagBits::eCompute;
+ 		for (uint32_t family = 0; family < families.size(); family++) {
+diff --git a/source/core/libs/prx/libSceAgcDriver/KytyShim/dll/kyty_gpu.def b/source/core/libs/prx/libSceAgcDriver/KytyShim/dll/kyty_gpu.def
+index ece20cf..b1ebd87 100644
+--- a/source/core/libs/prx/libSceAgcDriver/KytyShim/dll/kyty_gpu.def
++++ b/source/core/libs/prx/libSceAgcDriver/KytyShim/dll/kyty_gpu.def
+@@ -1,5 +1,6 @@
+ LIBRARY kyty_gpu.prx
+ EXPORTS
+     KytyDllCreate
++    KytyPrepareShaders
+ 
+ ; Saros-Recomp change notice: Saros-Recomp added this file for its Windows renderer. Recorded source revision: 2026-11-21. Public source revision: 2026-11-22.
+diff --git a/source/core/libs/prx/libSceAgcDriver/KytyShim/include/KytyPrepare.h b/source/core/libs/prx/libSceAgcDriver/KytyShim/include/KytyPrepare.h
+new file mode 100644
+index 0000000..aa6bc88
+--- /dev/null
++++ b/source/core/libs/prx/libSceAgcDriver/KytyShim/include/KytyPrepare.h
+@@ -0,0 +1,45 @@
++#ifndef CORE_LIBS_PRX_LIBSCEAGCDRIVER_KYTYSHIM_INCLUDE_KYTYPREPARE_H
++#define CORE_LIBS_PRX_LIBSCEAGCDRIVER_KYTYSHIM_INCLUDE_KYTYPREPARE_H
++
++#include <stdbool.h>
++#include <stdint.h>
++#include <wchar.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define KYTY_PREPARE_DONE 0
++// The caller stopped it. What was ready is saved, but the driver may still work on some shaders: the process has to end
++// now, without unloading its libraries (TerminateProcess).
++#define KYTY_PREPARE_STOPPED 1
++// The settings switch the lists or the shader cache off, or the title is not known.
++#define KYTY_PREPARE_NOTHING 2
++#define KYTY_PREPARE_NO_DEVICE 3
++#define KYTY_PREPARE_FAILED 4
++
++typedef struct KytyPrepareProgress {
++    uint32_t size;
++    uint32_t shaders;
++    uint32_t shaders_done;
++    uint32_t shaders_without_code;
++    uint32_t pipelines;
++    uint32_t pipelines_done;
++    uint32_t failed;
++    uint32_t video_memory_mib;
++    double seconds;
++} KytyPrepareProgress;
++
++// Called about four times a second. False stops the preparation, see KYTY_PREPARE_STOPPED.
++typedef bool (*KytyPrepareCallback)(const KytyPrepareProgress* progress, void* context);
++
++// Builds the shaders and pipelines of the title's lists without the game: no window, in a process of its own, which must
++// not start the renderer in any other way. The working directory is the game's play folder. The settings are read from
++// the environment and must be the ones the game gets, or the game does not accept the results.
++int KytyPrepareShaders(const wchar_t* param_json, KytyPrepareCallback callback, void* context);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
+diff --git a/source/core/libs/prx/libSceAgcDriver/KytyShim/src/Prepare.cpp b/source/core/libs/prx/libSceAgcDriver/KytyShim/src/Prepare.cpp
+new file mode 100644
+index 0000000..7fe165f
+--- /dev/null
++++ b/source/core/libs/prx/libSceAgcDriver/KytyShim/src/Prepare.cpp
+@@ -0,0 +1,112 @@
++#include "prx/libSceAgcDriver/KytyShim/include/KytyPrepare.h"
++#include "prx/libSceAgcDriver/KytyShim/src/Runtime.hpp"
++
++#include "common/emulatorConfig.h"
++#include "common/threads.h"
++#include "graphics/host_gpu/graphicContext.h"
++#include "graphics/host_gpu/renderer/pipeline/descriptorHeap.h"
++#include "graphics/host_gpu/renderer/pipeline/imageHeap.h"
++#include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
++#include "graphics/presentation/window.h"
++#include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
++#include "loader/systemContent.h"
++
++#include <chrono>
++#include <cstdint>
++#include <cstdio>
++#include <exception>
++#include <filesystem>
++#include <string>
++#include <thread>
++
++// Builds the shaders of the title's lists before the game starts. It does what a start of the game does with the lists,
++// and leaves the results where the next start looks for them, in _PipelineCache.
++
++namespace {
++
++using namespace Libs::Graphics;
++
++// What this process holds on the graphics card: here that is the pipelines and little else.
++std::uint32_t VideoMemoryMib(const GraphicContext& graphics) {
++    vk::PhysicalDeviceMemoryBudgetPropertiesEXT budget{};
++    vk::PhysicalDeviceMemoryProperties2 properties{.pNext = &budget};
++    graphics.physical_device.getMemoryProperties2(&properties);
++    std::uint64_t bytes = 0;
++    for (std::uint32_t heap = 0; heap < properties.memoryProperties.memoryHeapCount; ++heap) {
++        if (properties.memoryProperties.memoryHeaps[heap].flags & vk::MemoryHeapFlagBits::eDeviceLocal) bytes += budget.heapUsage[heap];
++    }
++    return static_cast<std::uint32_t>(bytes >> 20u);
++}
++
++int Prepare(const wchar_t* paramJson, KytyPrepareCallback callback, void* context) {
++    const auto start = std::chrono::steady_clock::now();
++    Loader::SystemContentLoadParamSfo(paramJson);
++    KytyShim::StartRuntime();
++    Common::InitializeThreads();
++    const auto store = ShaderStorePath();
++    if (store.empty() || !Config::PipelineManifestEnabled()) return KYTY_PREPARE_NOTHING;
++
++    auto& graphics = *new GraphicContext;  // it and the cache stay until the process ends when the caller stops the work
++    graphics.pipeline_cache_persistent = true;
++    std::string error;
++    if (!CreateHeadlessVulkan(graphics, nullptr, error)) {
++        std::fprintf(stderr, "[kyty] shader preparation: %s\n", error.c_str());
++        return KYTY_PREPARE_NO_DEVICE;
++    }
++    // As WindowContext::CreateVulkan and the render context do it for the game: the shaders depend on it.
++    ShaderRecompiler::IR::SetComputeIndirectFloors(256, 8);
++    graphics.image_heap_layout = ImageHeap::CreateLayout(graphics.device);
++    DescriptorHeap::CreateRayQueryLayout(graphics);
++
++    PipelineCache::PrepareListsOnly(std::filesystem::current_path() / "assets" / "pipelines");
++    bool finished = false;
++    KytyPrepareProgress told{.size = sizeof(KytyPrepareProgress)};
++    auto* cache = new PipelineCache(graphics, nullptr, store);
++    for (;;) {
++        const auto progress = cache->GetListProgress();
++        finished = progress.finished;
++        told.shaders = progress.shaders;
++        told.shaders_done = progress.shaders_done;
++        told.shaders_without_code = progress.shaders_without_code;
++        told.pipelines = progress.pipelines;
++        told.pipelines_done = progress.pipelines_done;
++        told.failed = progress.failed;
++        told.video_memory_mib = VideoMemoryMib(graphics);
++        told.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
++        const bool goOn = callback == nullptr || callback(&told, context);
++        if (finished || !goOn) break;
++        std::this_thread::sleep_for(std::chrono::milliseconds(250));
++    }
++    if (finished) {
++        delete cache;
++        // The driver may still be writing a cache of its own: it finishes that with the device.
++        graphics.device.destroyDescriptorSetLayout(graphics.ray_query_layout, nullptr);
++        graphics.device.destroyDescriptorSetLayout(graphics.image_heap_layout, nullptr);
++        graphics.device.destroy(nullptr);
++        graphics.instance.destroy(nullptr);
++        delete &graphics;
++    } else {
++        // Some shaders keep the driver busy for many more seconds, and it cannot be interrupted. What is ready is saved, and
++        // the threads are left to the end of the process.
++        cache->CheckpointAtProcessExit(std::chrono::seconds(60));
++    }
++    std::fprintf(stderr,
++                 "[kyty] shader preparation: %s after %.1f s, %u of %u shaders (%u without code) and %u of %u pipelines, %u failed, %u MB of video memory\n",
++                 finished ? "done" : "stopped", std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count(), told.shaders_done,
++                 told.shaders, told.shaders_without_code, told.pipelines_done, told.pipelines, told.failed, told.video_memory_mib);
++    std::fflush(nullptr);
++    return finished ? KYTY_PREPARE_DONE : KYTY_PREPARE_STOPPED;
++}
++
++}
++
++extern "C" int KytyPrepareShaders(const wchar_t* param_json, KytyPrepareCallback callback, void* context) {
++    if (param_json == nullptr) return KYTY_PREPARE_NOTHING;
++    try {
++        return Prepare(param_json, callback, context);
++    } catch (const std::exception& error) {
++        std::fprintf(stderr, "[kyty] shader preparation: %s\n", error.what());
++        std::fflush(stderr);
++        return KYTY_PREPARE_FAILED;
++    }
++}
+diff --git a/source/core/libs/prx/libSceAgcDriver/KytyShim/src/SystemContent.cpp b/source/core/libs/prx/libSceAgcDriver/KytyShim/src/SystemContent.cpp
+index 6cfacf8..19fc34e 100644
+--- a/source/core/libs/prx/libSceAgcDriver/KytyShim/src/SystemContent.cpp
++++ b/source/core/libs/prx/libSceAgcDriver/KytyShim/src/SystemContent.cpp
+@@ -293,10 +293,13 @@ private:
+     std::vector<Param>& _params;
+ };
+ 
++// Set in a process without a game: there is nobody who could resolve the guest's path.
++std::filesystem::path g_paramJson;
++
+ class ParamSfo {
+ public:
+     ParamSfo() {
+-        const auto path = ResolvePath_nid_no_patch(ParamJsonGuestPath);
++        const auto path = g_paramJson.empty() ? ResolvePath_nid_no_patch(ParamJsonGuestPath) : g_paramJson;
+         std::ifstream file(path, std::ios::binary);
+         if (!file) {
+             Report(path, "cannot be opened");
+@@ -396,6 +399,10 @@ std::optional<std::vector<Param>> ParseParamJson(std::string_view content) {
+ 
+ namespace Loader {
+ 
++void SystemContentLoadParamSfo(const std::filesystem::path& file_name) {
++    KytyShim::SystemContent::g_paramJson = file_name;
++}
++
+ bool SystemContentParamSfoGetInt(const char* name, int32_t* value) {
+     if (name == nullptr || value == nullptr) return false;
+     const auto* param = KytyShim::SystemContent::Params().Find(name);

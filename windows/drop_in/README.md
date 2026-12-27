@@ -11,6 +11,8 @@ Play Saros.exe --game PATH --profile fast
 Play Saros.exe --game PATH --profile reduced-detail
 Play Saros.exe --game PATH [--build-dir PATH] [--fullscreen | --windowed]
 Play Saros.exe --game PATH --prepare-only
+Play Saros.exe --game PATH --prepare-shaders
+Play Saros.exe --game PATH --no-shader-preparation
 Play Saros.exe --game PATH --check
 Play Saros.exe --game "D:\Games\Saros" --in-place --preset 720p60 --aim controller
 Play Saros.exe --game "E:\Games\Saros.zar" --fullscreen
@@ -22,7 +24,9 @@ On a single NTFS volume, the launcher hard-links large content files. On differe
 
 Click **PC Settings** in the pause menu or press **F2**. The game draws this page with its own pause-menu widgets. Click a category, a setting and its value. Choices save immediately. **Back** returns one level and **Resume** returns to gameplay. Opening the display-mode chooser keeps the current mode. The pause menu accepts mouse input with either camera input mode. **Key bindings** accepts keys and mouse buttons for individual actions and supports alternate bindings. Bindings and sensitivity change during play. Mouse look sends relative movement directly to the game camera. Keyboard actions use the controller action mapping. The game builds button prompts from the first binding at the next launch using the player's own UI font. Choose **Controller** in the launcher for the original prompts and both sticks. **Pause > Settings > Audio** has separate master, music, sound-effects and dialogue levels. **Exit to Desktop** closes the game from the pause menu.
 
-The performance profiles prepare known shaders from the local game during startup. They also build optimized compute pipelines in the background while the existing pipeline draws the effect. Shaders encountered for the first time can still cause a hitch.
+Before the first start, the launcher builds the shaders on the kit's list without opening the game, and shows how far it is. This is needed once, and again after a new graphics driver or a new kit. Press **Space** in the launcher's window to play at once: what is ready is kept, and the next start prepares the rest. The log is `last-shader-preparation.log` in the installation. This step needs a renderer with [the preparation patch](../experiments/prepare-shaders/README.md). With another renderer the launcher uses a shorter list, and builds it while the game starts.
+
+The performance profiles also build optimized compute pipelines in the background while the existing pipeline draws the effect. Shaders encountered for the first time can still cause a hitch.
 
 Borderless uses the Windows desktop resolution. Exclusive fullscreen requests the selected resolution and refresh rate through SDL. An unavailable exclusive mode falls back to the desktop. Windowed uses the selected client size. Presets include 1280 x 720, 1920 x 1080, 2560 x 1440, 2560 x 1080, 3440 x 1440, 3840 x 2160 and desktop resolution. The pause panel can save a resolution and display mode for the next launch. High frame limits and uncapped mode take full effect on restart. Uncapped removes the game FPS limit and runs the guest display clock at 360 Hz. Frame generation stays off.
 
