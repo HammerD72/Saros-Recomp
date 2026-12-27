@@ -15,8 +15,9 @@ LOW_EXE = "87b865670071270b131b9521eb1424f2519f7f64cdf411dd816d7e265a6652a3"
 REFERENCE_SEGMENTS = "f1c6737687d32e342c35cbdb6162afeec3ae6893845f9435fb241938dfafa006"
 
 
-FRAMED_EXE = "6a87f5e2031b16683217cf7eb8d1fc3a659385f884de096373f29b02a393cffa"
-FRAMED_LOW_EXE = "b9de51eb68ef5909e15c1e9a1a37b9128299bcac22adef2787b72c16037487ac"
+# Output of the pinned relinker with renderer-nov30/relinker.patch and drop_in/pc-relinker-tls.patch.
+FRAMED_EXE = "4db1bb5e39eb6695037ee14a73347ac35ae8a09e3775d028fcaa891b7bff38ce"
+FRAMED_LOW_EXE = "0b885510492e4dd50e0ee335416dbda2b5d4d2913b51980574e138fcb9a7b5cc"
 DISPLAY_PREFIXES = (
     bytes.fromhex("41c707"),
     bytes.fromhex("41c706"),
@@ -188,7 +189,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--relinker", type=Path, required=True, help="Path to the Windows AnyPS5 relinker.exe")
     parser.add_argument("--elf", type=Path, required=True, help="Decoded ELF for PPSA07631")
-    parser.add_argument("--updated-framing", action="store_true", help="Verify output of the late-frame-pointer relinker")
+    parser.add_argument("--updated-framing", action="store_true", help="Verify output of the relinker with the late-frame-pointer and TLS patches")
     parser.add_argument("--720p", dest="low", action="store_true", help="Build the 1280 by 720 title")
     parser.add_argument("--allow-variant", action="store_true",
                         help="Accept variant 01.000.000 or 01.005.002 ELFs and validate PE64 relinker outputs")

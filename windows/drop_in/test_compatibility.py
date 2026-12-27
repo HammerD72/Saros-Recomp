@@ -278,6 +278,13 @@ class LauncherCompatibility(unittest.TestCase):
             self.assertEqual([name for name in old if old[name] != corrected[name]], ["Saros.exe"])
         self.assertNotEqual(guest.FRAMED_EXE, guest.FRAMED_LOW_EXE)
 
+    def test_every_check_of_the_reference_title_expects_the_same_executable(self):
+        self.assertEqual(pc_settings.GAME_SHA256, guest.FRAMED_EXE)
+        patch_text = (Path(play.__file__).parent / "pc-videoout-tls.patch").read_text(encoding="utf-8")
+        added = next(line for line in patch_text.splitlines() if line.startswith("+") and "tlsGuestSha256 =" in line)
+        digest = bytes(int(value, 16) for value in added.split("{")[1].split("}")[0].split(","))
+        self.assertEqual(digest.hex(), guest.FRAMED_EXE)
+
     @unittest.skipUnless(os.getenv("SAROS_TEST_KIT") and os.getenv("ZARCHIVE_EXE"),
                          "requires the assembled Windows kit, Dokan and the ZArchive writer")
     def test_compressed_source_survives_remount(self):
@@ -656,6 +663,7 @@ with mounted_archive(*map(Path, sys.argv[2:])):
                 "files": runtime_files,
                 "performance_renderer_sha256": "f" * 64,
                 "guest_framing": "late-frame-pointer",
+                "relinker_sha256": "1" * 64,
             }), encoding="utf-8")
 
             workspace = root / "recompdata"
@@ -720,6 +728,24 @@ with mounted_archive(*map(Path, sys.argv[2:])):
                     self.assertEqual(play.run(args), 0)
                 self.assertIn("progress 1 Already built", buf2.getvalue())
                 self.assertEqual(prep_mock.call_count, 1)
+
+                # A kit with a different relinker converts the game again, once, and records the new relinker.
+                updated = json.loads(manifest_path.read_text(encoding="utf-8"))
+                updated["relinker_sha256"] = "2" * 64
+                manifest_path.write_text(json.dumps(updated), encoding="utf-8")
+                for _ in range(2):
+                    with patch.object(sys, "stdout", io.StringIO()):
+                        self.assertEqual(play.run(args), 0)
+                    self.assertEqual(prep_mock.call_count, 2)
+                self.assertEqual(play.read_json(workspace / "prepared.json")["relinker_sha256"], "2" * 64)
+
+                # So does an installation from a kit that did not record its relinker.
+                receipt = play.read_json(workspace / "prepared.json")
+                del receipt["relinker_sha256"]
+                (workspace / "prepared.json").write_text(json.dumps(receipt), encoding="utf-8")
+                with patch.object(sys, "stdout", io.StringIO()):
+                    self.assertEqual(play.run(args), 0)
+                self.assertEqual(prep_mock.call_count, 3)
 
                 # Launch run verifies 01.005.002 hook gating + Big Picture borderless + pad controller + language=2 + {data}/cache!
                 args.prepare_only = False

@@ -572,6 +572,8 @@ def run_game(args, source, game, workspace, in_place):
     regenerate = regenerate or receipt.get("preset", "1440p120") != preset
     regenerate = regenerate or tuple(receipt.get("size", (1280, 720) if low else pc_display.DEFAULT_SIZE)) != size
     regenerate = regenerate or receipt.get("guest_framing") != runtime.get("guest_framing")
+    # A corrected relinker has to replace the images an earlier kit converted, including variant dumps.
+    regenerate = regenerate or receipt.get("relinker_sha256") != runtime.get("relinker_sha256")
     if args.check and not regenerate:
         regenerate = any(digest(play / name) != sha for name, sha in recorded_files.items() if name != "Saros.exe")
         regenerate |= not _verify_prepared_title(play, size, recorded_canonical, recorded_size_words)
@@ -641,6 +643,7 @@ def run_game(args, source, game, workspace, in_place):
         write_json(stamp, {
             "runtime": build, "preset": preset, "size": list(size), "overlay": overlay,
             "guest_framing": runtime.get("guest_framing"),
+            "relinker_sha256": runtime.get("relinker_sha256"),
             "guest_manifest": digest(WINDOWS / "guest-files.json"),
             "content_version": content_version,
             "is_reference_01000": is_reference_01000,

@@ -90,7 +90,7 @@ OPTIONS = [
 # (the pointer at +16 leads to the two stored values, game thread and render thread) or, for "ref", of the bound
 # global itself; the type; and the value the performance profile runs with, which "default" writes back.
 # These addresses apply to the verified late-frame-pointer conversion of PPSA07631 01.000.000.
-GAME_SHA256 = "6a87f5e2031b16683217cf7eb8d1fc3a659385f884de096373f29b02a393cffa"
+GAME_SHA256 = "4db1bb5e39eb6695037ee14a73347ac35ae8a09e3775d028fcaa891b7bff38ce"
 LIVE = {
     "r.MotionBlurQuality": (0x920e600, "auto", "i", 4),
     "r.BloomQuality": (0x920e588, "auto", "i", 5),

@@ -1,0 +1,81 @@
+diff --git a/core/relinker/relinker/src/analysis/CodeInstructionCollector.cpp b/core/relinker/relinker/src/analysis/CodeInstructionCollector.cpp
+index a09b4c9788..691f127682 100644
+--- a/core/relinker/relinker/src/analysis/CodeInstructionCollector.cpp
++++ b/core/relinker/relinker/src/analysis/CodeInstructionCollector.cpp
+@@ -46,6 +46,8 @@ public:
+ 
+ constexpr std::uint16_t RegisterBit(const unsigned index) { return static_cast<std::uint16_t>(1u << index); }
+ 
++constexpr std::size_t MaxZeroPaddingAfterTransfer = 64;
++
+ bool UsedAsCodeAddress(const std::uint8_t* code, const std::size_t available, const std::size_t begin, const unsigned computed) {
+     constexpr std::uint16_t arguments = RegisterBit(7) | RegisterBit(6) | RegisterBit(2) | RegisterBit(1) | RegisterBit(8) | RegisterBit(9);
+     constexpr std::uint16_t preserved = RegisterBit(3) | RegisterBit(5) | RegisterBit(12) | RegisterBit(13) | RegisterBit(14) | RegisterBit(15);
+@@ -633,11 +635,16 @@ std::vector<Domain::VirtualAddress> CodeInstructionCollector::Collect(const std:
+         bool afterTransfer = false;
+         for (std::size_t position = nextPaddedStart(0); position < size;) {
+             if (progress && position % 65536 < 16) report(3500 + 2500 * (scannedBytes + position) / scanBytes);
+-            const auto aligned = (position + 15) & ~std::size_t{15};
+-            const bool zeroPadding = afterTransfer && aligned != position && aligned <= size && std::all_of(text + position, text + aligned, [](const std::uint8_t value) { return value == 0; });
++            std::size_t paddingEnd = position;
++            if (afterTransfer) {
++                const auto limit = std::min(size, position + MaxZeroPaddingAfterTransfer);
++                while (paddingEnd < limit && text[paddingEnd] == 0) ++paddingEnd;
++                if (paddingEnd % 16 != 0 && paddingEnd < limit) paddingEnd = position;
++                while (paddingEnd > position && paddingEnd % 16 != 0) --paddingEnd;
++            }
+             afterTransfer = false;
+-            if (zeroPadding) {
+-                position = aligned;
++            if (paddingEnd != position) {
++                position = paddingEnd;
+                 continue;
+             }
+             if (position + 1 < size && text[position] == 0 && text[position + 1] == 0) {
+diff --git a/core/relinker/relinker/tests/ConversionTests.cpp b/core/relinker/relinker/tests/ConversionTests.cpp
+index 71ddf7d970..9cd79ea664 100644
+--- a/core/relinker/relinker/tests/ConversionTests.cpp
++++ b/core/relinker/relinker/tests/ConversionTests.cpp
+@@ -340,6 +340,34 @@ void branchAcrossSignedBoundary() {
+     require(std::binary_search(instructions.begin(), instructions.end(), 0x7ffffffffffffff0ull), "Lost the branch target below the signed boundary");
+ }
+ 
++void fsAccessAfterLongZeroPadding() {
++    constexpr std::uint64_t base = 0x1000;
++    const std::array<std::uint8_t, 9> fsRead{0x64, 0x48, 0x8b, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00};
++    const auto collect = [&](std::size_t padding) {
++        std::vector<std::uint8_t> image(64 + 0x80, 0xcc);
++        const std::size_t entry = 64 + 0x10;
++        image[entry] = 0xc3;
++        std::fill_n(image.begin() + static_cast<std::ptrdiff_t>(entry + 1), padding, std::uint8_t{0});
++        const auto function = entry + 1 + padding;
++        std::copy(fsRead.begin(), fsRead.end(), image.begin() + static_cast<std::ptrdiff_t>(function));
++        image[function + fsRead.size()] = 0xc3;
++        Io::WriteU64(image, 24, base + 0x10);
++        Domain::ProgramHeader header{};
++        header.Type = 1;
++        header.Flags = 1;
++        header.Offset = 64;
++        header.MappedAddress = base;
++        header.FileSize = image.size() - 64;
++        header.MemorySize = header.FileSize;
++        const auto instructions = Relinker::CodeInstructionCollector().Collect(image, {header});
++        return std::binary_search(instructions.begin(), instructions.end(), base + (function - 64));
++    };
++    require(collect(15), "Lost an FS access after zero padding up to the next 16-byte boundary");
++    require(collect(31), "Lost an FS access after zero padding that crosses a 16-byte boundary");
++    require(collect(47), "Lost an FS access after zero padding that crosses two 16-byte boundaries");
++    require(!collect(79), "Took a zero run longer than function padding for padding");
++}
++
+ class FailingProgress final : public Domain::IProgress {
+ public:
+     std::string InputPath;
+@@ -634,6 +662,7 @@ int main() {
+         fixedBase();
+         scanning();
+         branchAcrossSignedBoundary();
++        fsAccessAfterLongZeroPadding();
+         diagnosticContext();
+         cancellation();
+         baseRelocations();

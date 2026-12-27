@@ -7,8 +7,10 @@ The published 30.96 FPS milestone used Saros PPSA07631 version 01.000.000. The s
 Use a Windows shell with Git, CMake, Ninja and a MinGW-w64 C++20 toolchain on PATH. The measured build used GCC 15.2. The relinker comes from this pinned AnyPS5 revision. [Upstream source](https://github.com/simnJS/AnyPS5/tree/35419f3c75ae73354fa551f52415cbd07c9c562c) · [Upstream build instructions](https://github.com/simnJS/AnyPS5/blob/35419f3c75ae73354fa551f52415cbd07c9c562c/docs/dev/BUILD.md)
 
 ```powershell
-git clone --filter=blob:none --no-checkout https://github.com/simnJS/AnyPS5.git AnyPS5
+git -c core.autocrlf=false clone -c core.autocrlf=false --filter=blob:none --no-checkout https://github.com/simnJS/AnyPS5.git AnyPS5
 git -C AnyPS5 checkout --detach 35419f3c75ae73354fa551f52415cbd07c9c562c
+git -C AnyPS5 -c core.autocrlf=false apply --whitespace=nowarn (Resolve-Path windows/experiments/renderer-nov30/relinker.patch)
+git -C AnyPS5 -c core.autocrlf=false apply --whitespace=nowarn (Resolve-Path windows/drop_in/pc-relinker-tls.patch)
 cmake -S AnyPS5 -B build-relinker -G Ninja -DANYPS5_RELINKER_ONLY=ON -DBUILD_TESTING=OFF -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++
 cmake --build build-relinker --target relinker
 ```
@@ -18,7 +20,7 @@ cmake --build build-relinker --target relinker
 Use Python 3.11 or later. Point `--elf` at the decoded game executable and `--modules` at the parent directory of the decoded `prx` and `sce_module` folders. Choose a new output directory. Run the command from the root of this repository.
 
 ```powershell
-python windows/recompile_guest.py --relinker build-relinker/core/relinker/relinker.exe --elf D:/Saros-input/Saros.elf --modules D:/Saros-input --output D:/Saros-Windows
+python windows/recompile_guest.py --updated-framing --relinker build-relinker/core/relinker/relinker.exe --elf D:/Saros-input/Saros.elf --modules D:/Saros-input --output D:/Saros-Windows
 ```
 
 The script recognizes the measured title by its hash, sets its two back-buffer dimensions to 2560 × 1440 in a temporary copy and runs the Intel-compatible Windows conversion with frame red zones. A successful build prints `Verified 41 Windows images`. The executable is `Saros.exe` and the modules are under `app0/prx` and `app0/sce_module`. [Output hashes](guest-files.json)
