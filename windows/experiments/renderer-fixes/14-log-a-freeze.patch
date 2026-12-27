@@ -1,0 +1,393 @@
+diff --git a/source/core/libs/prx/libSceAgcDriver/KytyShim/src/EntryGpu.cpp b/source/core/libs/prx/libSceAgcDriver/KytyShim/src/EntryGpu.cpp
+index 44e6165769f0d1b474042a98bfab9b94d1e6d62e..c1794bc7c0112c11a56a8849721414e25df05595 100644
+--- a/source/core/libs/prx/libSceAgcDriver/KytyShim/src/EntryGpu.cpp
++++ b/source/core/libs/prx/libSceAgcDriver/KytyShim/src/EntryGpu.cpp
+@@ -71,6 +71,7 @@ namespace KytyShim {
+ void StartRuntime();
+ void ReportNativeRayTracing(const Libs::Graphics::GraphicContext& graphics);
+ void RouteInterrupts(Libs::Graphics::RenderContext& renderer);
++void StartFreezeReport();
+ void InstallFaultChain();
+ void RemoveFaultChain();
+ 
+@@ -149,6 +150,7 @@ void Initialize() {
+     g_renderer = &presenter.Renderer();
+     g_renderer->InitializeGpu(&video_out);
+     KytyShim::RouteInterrupts(*g_renderer);
++    KytyShim::StartFreezeReport();
+ }
+ 
+ void Shutdown() {
+diff --git a/source/core/libs/prx/libSceAgcDriver/KytyShim/src/FreezeReport.cpp b/source/core/libs/prx/libSceAgcDriver/KytyShim/src/FreezeReport.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..8fdedac60722706171aa7236bb7990fac990360f
+--- /dev/null
++++ b/source/core/libs/prx/libSceAgcDriver/KytyShim/src/FreezeReport.cpp
+@@ -0,0 +1,305 @@
++#include "prx/libSceAgcDriver/KytyShim/src/EntryApi.hpp"
++#include "prx/libSceAgcDriver/KytyShim/src/Runtime.hpp"
++#include "prx/libc/include/Shutdown.hpp"
++
++#include "graphics/guest_gpu/command_processor/commandProcessor.h"
++#include "graphics/guest_gpu/graphicsRun.h"
++#include "graphics/host_gpu/renderer/commandScheduler.h"
++#include "graphics/host_gpu/renderer/masterSemaphore.h"
++#include "graphics/host_gpu/renderer/renderContext.h"
++#include "kernel/memory.h"
++
++#include <algorithm>
++#include <array>
++#include <chrono>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <string>
++#include <thread>
++#include <unordered_map>
++#include <vector>
++
++#ifdef _WIN32
++#include <windows.h>
++#include <tlhelp32.h>
++#endif
++
++// Writes to the log what a stuck game waits for.
++//
++// All that a player can report of a freeze is that the picture stopped. When no frame has come for some
++// seconds, this logs what the guest's graphics and compute queues wait for and what is there instead, how far
++// the GPU is, and where each thread of the process is. A minute into the same freeze it does so once more:
++// what has moved since is not stuck.
++//
++// It is a thread that reads one counter every second. KYTY_FREEZE_REPORT_SECONDS sets how long to wait for a
++// frame, 0 switches it off.
++
++namespace KytyShim {
++
++namespace {
++
++using Clock = std::chrono::steady_clock;
++
++constexpr std::uint64_t MinFrames = 30;      // before that the game is still starting
++constexpr unsigned MaxFreezes = 3;           // in one session
++constexpr auto SecondLook = std::chrono::seconds(60);
++
++int FreezeSeconds() {
++    const char* value = std::getenv("KYTY_FREEZE_REPORT_SECONDS");
++    return value != nullptr ? std::max(0, std::atoi(value)) : 10;
++}
++
++const char* WaitName(std::uint32_t function) {
++    static constexpr std::array<const char*, 7> names{"anything", "less than", "at most", "equal to", "other than", "at least", "more than"};
++    return function < names.size() ? names[function] : "?";
++}
++
++void ReportQueues() {
++    auto& renderer = Entry::Renderer();
++    auto& scheduler = renderer.GetCommandScheduler();
++    const auto& master = scheduler.GetMasterSemaphore();
++    std::uint64_t reached = 0;
++    const auto result = renderer.GetGraphics().device.getSemaphoreCounterValue(master.Handle(), &reached);
++    std::fprintf(stderr, "[freeze] GPU work: %llu handed over, %llu done (%s), next %llu\n",
++                 static_cast<unsigned long long>(scheduler.SubmittedTick()), static_cast<unsigned long long>(reached),
++                 result == vk::Result::eSuccess ? "device answers" : vk::to_string(result).c_str(),
++                 static_cast<unsigned long long>(scheduler.CurrentTick()));
++    std::array<Libs::Graphics::GuestGpu::BlockedWait, 64> waits{};
++    const auto count = Entry::Gpu().BlockedWaits(waits.data(), waits.size());
++    if (count == 0) std::fprintf(stderr, "[freeze] no graphics or compute queue waits for memory\n");
++    for (std::size_t index = 0; index < count; ++index) {
++        const auto& wait = waits[index];
++        char queue[48];
++        if (wait.queue == 0) std::snprintf(queue, sizeof(queue), "graphics queue");
++        else std::snprintf(queue, sizeof(queue), "compute queue %u of pipe %u", (wait.queue - 1) % 8, (wait.queue - 1) / 8);
++        std::uint64_t value = 0;
++        const auto bytes = std::min<std::uint32_t>(wait.bytes, sizeof(value));
++        if (bytes == 0) {
++            std::fprintf(stderr, "[freeze] %s waits for a rewind packet at 0x%llx\n", queue, static_cast<unsigned long long>(wait.address));
++        } else if (!Libs::LibKernel::Memory::TryReadBacking(wait.address, &value, bytes)) {
++            std::fprintf(stderr, "[freeze] %s waits for memory at 0x%llx that cannot be read\n", queue, static_cast<unsigned long long>(wait.address));
++        } else {
++            const bool there = wait.function < 7 && Libs::Graphics::TestWaitRegMemValue(value, wait.reference, wait.mask, wait.function);
++            std::fprintf(stderr, "[freeze] %s waits for a value %s 0x%llx at 0x%llx (mask 0x%llx, %u bytes), 0x%llx is there%s\n", queue,
++                         WaitName(wait.function), static_cast<unsigned long long>(wait.reference), static_cast<unsigned long long>(wait.address),
++                         static_cast<unsigned long long>(wait.mask), wait.bytes, static_cast<unsigned long long>(value),
++                         there ? ": the wait is over, but the queue does not go on" : "");
++        }
++    }
++}
++
++#ifdef _WIN32
++
++struct Module {
++    std::uintptr_t begin = 0;
++    std::uintptr_t end = 0;
++    std::string name;
++    bool windows = false;
++};
++
++struct ThreadPlace {
++    HANDLE handle = nullptr;
++    DWORD id = 0;
++    std::uint64_t used = 0;
++    std::string name;
++};
++
++std::vector<Module> Modules() {
++    std::vector<Module> modules;
++    wchar_t folder[MAX_PATH]{};
++    const auto length = GetWindowsDirectoryW(folder, MAX_PATH);
++    const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, GetCurrentProcessId());
++    if (snapshot == INVALID_HANDLE_VALUE) return modules;
++    MODULEENTRY32W entry{};
++    entry.dwSize = sizeof(entry);
++    for (BOOL more = Module32FirstW(snapshot, &entry); more; more = Module32NextW(snapshot, &entry)) {
++        char name[128]{};
++        WideCharToMultiByte(CP_UTF8, 0, entry.szModule, -1, name, sizeof(name) - 1, nullptr, nullptr);
++        const auto begin = reinterpret_cast<std::uintptr_t>(entry.modBaseAddr);
++        modules.push_back({begin, begin + entry.modBaseSize, name, length != 0 && _wcsnicmp(entry.szExePath, folder, length) == 0});
++    }
++    CloseHandle(snapshot);
++    std::ranges::sort(modules, {}, &Module::begin);
++    return modules;
++}
++
++const Module* Find(const std::vector<Module>& modules, std::uintptr_t address) {
++    const auto after = std::ranges::upper_bound(modules, address, {}, &Module::begin);
++    if (after == modules.begin()) return nullptr;
++    const auto& module = *std::prev(after);
++    return address < module.end ? &module : nullptr;
++}
++
++std::uint64_t ProcessorTime(HANDLE thread) {
++    FILETIME created{}, exited{}, kernel{}, user{};
++    if (!GetThreadTimes(thread, &created, &exited, &kernel, &user)) return 0;
++    const auto ticks = [](const FILETIME& time) { return std::uint64_t{time.dwHighDateTime} << 32 | time.dwLowDateTime; };
++    return ticks(kernel) + ticks(user);
++}
++
++std::vector<ThreadPlace> Threads() {
++    std::vector<ThreadPlace> threads;
++    const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
++    if (snapshot == INVALID_HANDLE_VALUE) return threads;
++    THREADENTRY32 entry{};
++    entry.dwSize = sizeof(entry);
++    for (BOOL more = Thread32First(snapshot, &entry); more; more = Thread32Next(snapshot, &entry)) {
++        if (entry.th32OwnerProcessID != GetCurrentProcessId() || entry.th32ThreadID == GetCurrentThreadId()) continue;
++        const HANDLE handle = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, entry.th32ThreadID);
++        if (handle == nullptr) continue;
++        ThreadPlace thread{handle, entry.th32ThreadID, ProcessorTime(handle), "unnamed"};
++        PWSTR wide = nullptr;
++        if (SUCCEEDED(GetThreadDescription(handle, &wide)) && wide != nullptr && wide[0] != 0) {
++            char name[96]{};
++            WideCharToMultiByte(CP_UTF8, 0, wide, -1, name, sizeof(name) - 1, nullptr, nullptr);
++            thread.name = name;
++        }
++        if (wide != nullptr) LocalFree(wide);
++        threads.push_back(std::move(thread));
++    }
++    CloseHandle(snapshot);
++    return threads;
++}
++
++bool AfterCall(std::uintptr_t address) {
++    std::array<std::uint8_t, 7> code{};
++    SIZE_T copied = 0;
++    if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<LPCVOID>(address - code.size()), code.data(), code.size(), &copied) || copied != code.size()) return false;
++    if (code[2] == 0xe8) return true;
++    // call through a register or memory: ff /2 with 0, 1, 2, 4 or 5 bytes behind the ModRM byte
++    for (const std::size_t at : {5u, 4u, 3u, 1u, 0u})
++        if (code[at] == 0xff && (code[at + 1] & 0x38) == 0x10) return true;
++    return false;
++}
++
++// The return addresses on a thread's stack, and its position in `top`. A stopped thread can hold any lock, the
++// heap's too, so between SuspendThread and ResumeThread there are only calls into the kernel.
++std::vector<std::uintptr_t> Callers(HANDLE thread, const std::vector<Module>& modules, std::uintptr_t& top) {
++    static std::array<std::uintptr_t, 4096> stack;
++    constexpr std::size_t MaxCallers = 14;
++    std::vector<std::uintptr_t> callers;
++    callers.reserve(MaxCallers);
++    CONTEXT context{};
++    context.ContextFlags = CONTEXT_CONTROL;
++    SIZE_T copied = 0;
++    if (SuspendThread(thread) == static_cast<DWORD>(-1)) return callers;
++    if (GetThreadContext(thread, &context)) {
++        MEMORY_BASIC_INFORMATION memory{};
++        if (VirtualQuery(reinterpret_cast<LPCVOID>(context.Rsp), &memory, sizeof(memory)) == sizeof(memory) && memory.State == MEM_COMMIT) {
++            const auto end = reinterpret_cast<std::uintptr_t>(memory.BaseAddress) + memory.RegionSize;
++            const auto bytes = std::min<std::uintptr_t>(sizeof(stack), end - context.Rsp);
++            if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<LPCVOID>(context.Rsp), stack.data(), bytes, &copied)) copied = 0;
++        }
++    }
++    ResumeThread(thread);
++    top = context.Rip;
++    for (std::size_t index = 0; index < copied / sizeof(std::uintptr_t) && callers.size() < MaxCallers; ++index) {
++        const auto* module = Find(modules, stack[index]);
++        if (module != nullptr && !module->windows && AfterCall(stack[index])) callers.push_back(stack[index]);
++    }
++    return callers;
++}
++
++std::string Place(const std::vector<Module>& modules, std::uintptr_t address) {
++    char text[192];
++    if (const auto* module = Find(modules, address)) std::snprintf(text, sizeof(text), "%s+0x%llx", module->name.c_str(), static_cast<unsigned long long>(address - module->begin));
++    else std::snprintf(text, sizeof(text), "0x%llx", static_cast<unsigned long long>(address));
++    return text;
++}
++
++// `seen` holds where each thread was at the first look into this freeze.
++void ReportThreads(std::unordered_map<DWORD, std::string>& seen) {
++    const auto modules = Modules();
++    auto threads = Threads();
++    constexpr auto Measured = std::chrono::milliseconds(1000);
++    std::this_thread::sleep_for(Measured);
++    const bool again = !seen.empty();
++    unsigned same = 0, windows = 0;
++    for (auto& thread : threads) {
++        const auto used = ProcessorTime(thread.handle) - thread.used;
++        const auto busy = static_cast<unsigned>(used * 100 / (static_cast<std::uint64_t>(Measured.count()) * 10'000));
++        std::uintptr_t top = 0;
++        const auto callers = Callers(thread.handle, modules, top);
++        CloseHandle(thread.handle);
++        if (callers.empty() && busy < 5) {
++            ++windows;
++            continue;
++        }
++        auto place = Place(modules, top);
++        for (const auto caller : callers) place += " < " + Place(modules, caller);
++        auto& before = seen[thread.id];
++        if (again && busy < 5 && before == place) {
++            ++same;
++            continue;
++        }
++        std::fprintf(stderr, "[freeze] thread %lu '%s', %u%% busy: %s\n", thread.id, thread.name.c_str(), busy, place.c_str());
++        before = std::move(place);
++    }
++    if (again) std::fprintf(stderr, "[freeze] %u threads are where they were at the first look\n", same);
++    std::fprintf(stderr, "[freeze] %u threads wait in Windows code only\n", windows);
++}
++
++#else
++
++void ReportThreads(std::unordered_map<unsigned long, std::string>&) {}
++
++#endif
++
++void Report(std::uint64_t frames, Clock::time_point since, std::unordered_map<unsigned long, std::string>& seen) {
++    const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(Clock::now() - since).count();
++    std::fprintf(stderr, "[freeze] no new frame for %lld s, after %llu frames\n", static_cast<long long>(seconds), static_cast<unsigned long long>(frames));
++    ReportQueues();
++    ReportThreads(seen);
++    std::fflush(stderr);
++}
++
++void Watch(std::chrono::seconds limit) {
++#ifdef _WIN32
++    SetThreadDescription(GetCurrentThread(), L"kytyFreezeReport");
++#endif
++    const auto stopping = LibcShutdownToken_nid_postfix();
++    std::uint64_t frames = 0;
++    auto since = Clock::now();
++    unsigned freezes = 0, looks = 0;
++    std::unordered_map<unsigned long, std::string> seen;
++    while (!stopping.stop_requested()) {
++        std::this_thread::sleep_for(std::chrono::seconds(1));
++        const auto now = Clock::now();
++        const auto current = Present::CompletedFlips();
++        if (current != frames) {
++            if (looks != 0) {
++                std::fprintf(stderr, "[freeze] frames go on after %lld s\n", static_cast<long long>(std::chrono::duration_cast<std::chrono::seconds>(now - since).count()));
++                std::fflush(stderr);
++                if (++freezes == MaxFreezes) return;
++            }
++            frames = current;
++            since = now;
++            looks = 0;
++            seen.clear();
++            continue;
++        }
++        if (frames < MinFrames || stopping.stop_requested() || !Entry::GpuStarted()) continue;
++        if ((looks == 0 && now - since >= limit) || (looks == 1 && now - since >= limit + SecondLook)) {
++            ++looks;
++            try {
++                Report(frames, since, seen);
++            } catch (...) {
++                return; // the process is shutting down
++            }
++        }
++    }
++}
++
++}
++
++void StartFreezeReport() {
++    static bool started = false;
++    const auto seconds = FreezeSeconds();
++    if (started || seconds == 0) return;
++    started = true;
++    std::thread(Watch, std::chrono::seconds(seconds)).detach();
++}
++
++}
+diff --git a/source/core/libs/prx/libSceAgcDriver/KytyShim/src/Runtime.hpp b/source/core/libs/prx/libSceAgcDriver/KytyShim/src/Runtime.hpp
+index f9a01cbc794438ec6b071098e87bebc78441edeb..df40e09b833ef77adac4cfeacd9416a048a16aed 100644
+--- a/source/core/libs/prx/libSceAgcDriver/KytyShim/src/Runtime.hpp
++++ b/source/core/libs/prx/libSceAgcDriver/KytyShim/src/Runtime.hpp
+@@ -3,6 +3,8 @@
+ 
+ #include "kernel/eventQueue.h"
+ 
++#include <cstdint>
++
+ namespace Libs::Graphics {
+ class RenderContext;
+ struct GraphicContext;
+@@ -21,6 +23,16 @@ void ReportNativeRayTracing(const Libs::Graphics::GraphicContext& graphics);
+ 
+ void RouteInterrupts(Libs::Graphics::RenderContext& renderer);
+ 
++// Logs what a game that shows no new frames waits for.
++void StartFreezeReport();
++
++namespace Present {
++
++// How many frames of the game the GPU has finished.
++std::uint64_t CompletedFlips() noexcept;
++
++}
++
+ }
+ 
+ #endif
+diff --git a/source/core/libs/prx/libSceAgcDriver/KytyShim/src/VideoOut.cpp b/source/core/libs/prx/libSceAgcDriver/KytyShim/src/VideoOut.cpp
+index 334e15f69533ca4f7418f27011a0e6486bc24944..4404d1e5aee71977b1be39bb218dd584db2af196 100644
+--- a/source/core/libs/prx/libSceAgcDriver/KytyShim/src/VideoOut.cpp
++++ b/source/core/libs/prx/libSceAgcDriver/KytyShim/src/VideoOut.cpp
+@@ -120,6 +120,8 @@ PresentationState& State() {
+     return *state;
+ }
+ 
++std::atomic<std::uint64_t> completedFlips{0};
++
+ [[noreturn]] void Stop(const char* where, std::exception_ptr error) noexcept {
+     try {
+         std::rethrow_exception(error);
+@@ -435,6 +437,10 @@ Libs::Graphics::ImageInfo DisplayBufferImage(const AgcDriver::DisplayBuffer& buf
+     return DisplayImageInfo(buffer);
+ }
+ 
++std::uint64_t CompletedFlips() noexcept {
++    return completedFlips.load(std::memory_order_relaxed);
++}
++
+ }
+ 
+ namespace Libs::VideoOut {
+@@ -529,6 +535,7 @@ void VideoOutDriver::CompleteFlip(uint64_t request_id) {
+             state.flips.erase(found);
+         }
+         for (auto* frame : abandoned) State().presenter.Discard(*frame);
++        KytyShim::Present::completedFlips.fetch_add(1, std::memory_order_relaxed);
+         request->GpuReady(std::make_shared<AgcDriver::FrameTiming>(request_id));
+     } catch (const ProcessShutdown&) {
+     } catch (...) {

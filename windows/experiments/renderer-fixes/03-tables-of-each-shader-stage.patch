@@ -1,0 +1,249 @@
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/pipeline/descriptors.cpp b/source/core/kyty/graphics/host_gpu/renderer/pipeline/descriptors.cpp
+index ab2eab72774306e981e14b4a12a6f5bd8ba52a72..1cd96cc9528ef7367a8de525652b295409a5b4b7 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/pipeline/descriptors.cpp
++++ b/source/core/kyty/graphics/host_gpu/renderer/pipeline/descriptors.cpp
+@@ -1278,14 +1278,8 @@ static bool TableImageReady(const Image& image, const TextureBinding& texture) {
+ 	       texture.desc.type != TextureCache::BindingType::Storage && ImageReadReady(image, texture);
+ }
+ 
+-void RenderExecutor::MarkTableElement(TableBindingState& state, uint32_t element) {
+-	if (state.marks[element] != state.mark_stamp) {
+-		state.marks[element] = state.mark_stamp;
+-		m_table_marked.push_back(element);
+-	}
+-}
+-
+-void RenderExecutor::MarkTablePages(TableBindingState& state, uint64_t address, uint64_t size) {
++void RenderExecutor::MarkTablePages(TableBindingState& state, PreparedBindings& prepared,
++                                    uint64_t address, uint64_t size) {
+ 	if (size == 0) {
+ 		return;
+ 	}
+@@ -1297,25 +1291,25 @@ void RenderExecutor::MarkTablePages(TableBindingState& state, uint64_t address,
+ 	auto span = std::ranges::lower_bound(state.spans, from, {}, &TableBindingState::PageSpan::first);
+ 	for (; span != state.spans.end() && span->first <= last; ++span) {
+ 		if (span->last >= first) {
+-			MarkTableElement(state, span->element);
++			prepared.MarkTableElement(state.marks, state.mark_stamp, span->element);
+ 		}
+ 	}
+ }
+ 
+-void RenderExecutor::MarkTableChanges(TableBindingState& state) {
++void RenderExecutor::MarkTableChanges(TableBindingState& state, PreparedBindings& prepared) {
+ 	const auto backing_epoch = Libs::LibKernel::Memory::BackingEpoch();
+ 	if (backing_epoch != state.backing_epoch) {
+ 		for (const auto element: state.unchecked_backing) {
+-			MarkTableElement(state, element);
++			prepared.MarkTableElement(state.marks, state.mark_stamp, element);
+ 		}
+ 		m_table_changes.clear();
+ 		if (Libs::LibKernel::Memory::BackingChangesSince(state.backing_epoch, m_table_changes)) {
+ 			for (const auto& [address, size]: m_table_changes) {
+-				MarkTablePages(state, address, size);
++				MarkTablePages(state, prepared, address, size);
+ 			}
+ 		} else {
+ 			for (uint32_t element = 0; element < state.elements.size(); element++) {
+-				MarkTableElement(state, element);
++				prepared.MarkTableElement(state.marks, state.mark_stamp, element);
+ 			}
+ 		}
+ 		state.backing_epoch = backing_epoch;
+@@ -1329,11 +1323,11 @@ void RenderExecutor::MarkTableChanges(TableBindingState& state) {
+ 		    [&](uint64_t address, uint64_t size) { m_table_changes.emplace_back(address, size); });
+ 		if (known) {
+ 			for (const auto& [address, size]: m_table_changes) {
+-				MarkTablePages(state, address, size);
++				MarkTablePages(state, prepared, address, size);
+ 			}
+ 		} else {
+ 			for (uint32_t element = 0; element < state.elements.size(); element++) {
+-				MarkTableElement(state, element);
++				prepared.MarkTableElement(state.marks, state.mark_stamp, element);
+ 			}
+ 		}
+ 		state.set_epoch = set_epoch;
+@@ -1431,7 +1425,7 @@ void RenderExecutor::IndexTableSlots(TableBindingState& state) {
+ 
+ void RenderExecutor::PatchTableSlots(const ShaderRecompiler::IR::CompiledShaderInfo& program,
+                                      const ShaderRecompiler::IR::ResourceSnapshot&   snapshot,
+-                                     TableBindingState& state, uint64_t stamp) {
++                                     TableBindingState& state, PreparedBindings& prepared, uint64_t stamp) {
+ 	auto& texture_cache = m_context.GetTextureCache();
+ 	const ShaderRecompiler::IR::DescriptorValue null_value {.dword_count = 8u};
+ 	std::vector<uint32_t> roots;
+@@ -1492,7 +1486,7 @@ void RenderExecutor::PatchTableSlots(const ShaderRecompiler::IR::CompiledShaderI
+ 		}
+ 		element_of[version_slot]  = index;
+ 		state.slots[changed.slot] = index;
+-		MarkTableElement(state, index);
++		prepared.MarkTableElement(state.marks, state.mark_stamp, index);
+ 	}
+ 	MergeTableSpans(state, sorted_spans);
+ 	IndexTableSlots(state);
+@@ -1501,11 +1495,11 @@ void RenderExecutor::PatchTableSlots(const ShaderRecompiler::IR::CompiledShaderI
+ 		unused += state.element_slot_begin[element + 1] == state.element_slot_begin[element] ? 1 : 0;
+ 	}
+ 	if (unused > std::max<size_t>(64, state.elements.size() / 16)) {
+-		DropUnusedTableElements(state);
++		DropUnusedTableElements(state, prepared);
+ 	}
+ }
+ 
+-void RenderExecutor::DropUnusedTableElements(TableBindingState& state) {
++void RenderExecutor::DropUnusedTableElements(TableBindingState& state, PreparedBindings& prepared) {
+ 	auto&      texture_cache = m_context.GetTextureCache();
+ 	const auto count         = static_cast<uint32_t>(state.elements.size());
+ 	auto&      remap         = m_table_remap;
+@@ -1545,7 +1539,7 @@ void RenderExecutor::DropUnusedTableElements(TableBindingState& state) {
+ 	};
+ 	renumber(state.always);
+ 	renumber(state.unchecked_backing);
+-	renumber(m_table_marked);
++	renumber(prepared.table_visits);
+ 	std::erase_if(state.spans, [&](const auto& span) { return remap[span.element] == UINT32_MAX; });
+ 	for (auto& span: state.spans) {
+ 		span.element = remap[span.element];
+@@ -1650,10 +1644,10 @@ bool RenderExecutor::ReuseTableBindings(const ShaderRecompiler::IR::CompiledShad
+ 		return false;
+ 	}
+ 	state.mark_stamp++;
+-	m_table_marked.clear();
++	prepared.table_visits.clear();
+ 	m_table_moved_slots.clear();
+ 	if (!m_table_changed_slots.empty()) {
+-		PatchTableSlots(program, snapshot, state, stamp);
++		PatchTableSlots(program, snapshot, state, prepared, stamp);
+ 	}
+ 	auto& texture_cache = m_context.GetTextureCache();
+ 	for (const auto element: state.always) {
+@@ -1663,14 +1657,13 @@ bool RenderExecutor::ReuseTableBindings(const ShaderRecompiler::IR::CompiledShad
+ 		    texture_cache.ColorClearSettled(resolution.texture.desc, resolution.clear_memo)) {
+ 			continue;
+ 		}
+-		MarkTableElement(state, element);
++		prepared.MarkTableElement(state.marks, state.mark_stamp, element);
+ 	}
+-	MarkTableChanges(state);
+-	for (const auto element: m_table_marked) {
++	MarkTableChanges(state, prepared);
++	for (const auto element: prepared.table_visits) {
+ 		auto& entry = state.elements[element];
+ 		(void)ResolveTableElement(*entry.table, entry.source, stamp, entry.resolution);
+ 	}
+-	prepared.table_visits      = m_table_marked;
+ 	prepared.table_moved_slots = m_table_moved_slots;
+ 	return true;
+ }
+@@ -1780,13 +1773,13 @@ void RenderExecutor::RebindReusedTables(PreparedBindings& prepared) {
+ 	});
+ 	for (uint32_t check = 0; check < check_count; check++) {
+ 		if (m_table_flags[check] != 0) {
+-			MarkTableElement(state, m_table_checks[check]);
++			prepared.MarkTableElement(state.marks, state.mark_stamp, m_table_checks[check]);
+ 		}
+ 	}
+ 	size_t visited = 0;
+ 	for (;;) {
+-		for (; visited < m_table_marked.size(); visited++) {
+-			auto& element = state.elements[m_table_marked[visited]];
++		for (; visited < prepared.table_visits.size(); visited++) {
++			auto& element = state.elements[prepared.table_visits[visited]];
+ 			auto& texture = element.resolution->texture;
+ 			auto& view    = element.resolution->view;
+ 			if (stale(texture)) {
+@@ -1815,19 +1808,19 @@ void RenderExecutor::RebindReusedTables(PreparedBindings& prepared) {
+ 				texture_cache.PinImage(element.pinned);
+ 			}
+ 			TableElementChanged(*element.resolution);
+-			state.checked[m_table_marked[visited]] = {};
++			state.checked[prepared.table_visits[visited]] = {};
+ 		}
+-		MarkTableChanges(state);
+-		if (visited == m_table_marked.size()) {
++		MarkTableChanges(state, prepared);
++		if (visited == prepared.table_visits.size()) {
+ 			break;
+ 		}
+-		for (auto index = visited; index < m_table_marked.size(); index++) {
+-			auto& element = state.elements[m_table_marked[index]];
++		for (auto index = visited; index < prepared.table_visits.size(); index++) {
++			auto& element = state.elements[prepared.table_visits[index]];
+ 			(void)ResolveTableElement(*element.table, element.source, m_table_prepare_stamp,
+ 			                          element.resolution);
+ 		}
+ 	}
+-	for (const auto index: m_table_marked) {
++	for (const auto index: prepared.table_visits) {
+ 		const auto& element    = state.elements[index];
+ 		const auto& resolution = *element.resolution;
+ 		if (resolution.range.address != element.span_range.address ||
+@@ -1838,7 +1831,6 @@ void RenderExecutor::RebindReusedTables(PreparedBindings& prepared) {
+ 			break;
+ 		}
+ 	}
+-	prepared.table_visits = m_table_marked;
+ }
+ 
+ void RenderExecutor::FlushDeferredDispatchBarrier() {
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/pipeline/descriptors.h b/source/core/kyty/graphics/host_gpu/renderer/pipeline/descriptors.h
+index e63a3342ec339f37d02b684a0c4b6b166cba89b0..eeb407e580c3c7486898ce6264b70579db1cb52b 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/pipeline/descriptors.h
++++ b/source/core/kyty/graphics/host_gpu/renderer/pipeline/descriptors.h
+@@ -12,6 +12,7 @@
+ #include <cstdint>
+ #include <cstring>
+ #include <type_traits>
++#include <span>
+ #include <vector>
+ 
+ namespace Libs::Graphics {
+@@ -96,6 +97,13 @@ struct PreparedBindings {
+ 	std::vector<TextureDescDerivation*>                image_descs;
+ 	const DrawTemplateStage* template_stage  = nullptr;
+ 	uint64_t                 template_images = 0;
++
++	void MarkTableElement(std::span<uint64_t> marks, uint64_t stamp, uint32_t element) {
++		if (marks[element] != stamp) {
++			marks[element] = stamp;
++			table_visits.push_back(element);
++		}
++	}
+ };
+ 
+ [[nodiscard]] vk::DescriptorType
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/render.h b/source/core/kyty/graphics/host_gpu/renderer/render.h
+index b4f83d5bcfe6b97d7199e5dd6c44bbbc01368220..420e2098ebc7b7569655720897b1e147bb785209 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/render.h
++++ b/source/core/kyty/graphics/host_gpu/renderer/render.h
+@@ -531,17 +531,16 @@ private:
+ 	                                      const ShaderRecompiler::IR::ResourceSnapshot&   snapshot,
+ 	                                      TableBindingState& state, uint64_t stamp,
+ 	                                      PreparedBindings& prepared);
+-	void MarkTableChanges(TableBindingState& state);
+-	void MarkTableElement(TableBindingState& state, uint32_t element);
+-	void MarkTablePages(TableBindingState& state, uint64_t address, uint64_t size);
++	void MarkTableChanges(TableBindingState& state, PreparedBindings& prepared);
++	void MarkTablePages(TableBindingState& state, PreparedBindings& prepared, uint64_t address, uint64_t size);
+ 	void RebuildTableSpans(TableBindingState& state);
+ 	static void AddTableSpans(TableBindingState& state, uint32_t element);
+ 	void MergeTableSpans(TableBindingState& state, size_t sorted);
+ 	static void IndexTableSlots(TableBindingState& state);
+ 	void PatchTableSlots(const ShaderRecompiler::IR::CompiledShaderInfo& program,
+ 	                     const ShaderRecompiler::IR::ResourceSnapshot&   snapshot,
+-	                     TableBindingState& state, uint64_t stamp);
+-	void DropUnusedTableElements(TableBindingState& state);
++	                     TableBindingState& state, PreparedBindings& prepared, uint64_t stamp);
++	void DropUnusedTableElements(TableBindingState& state, PreparedBindings& prepared);
+ 	void FinishTableBindings(TableBindingState& state, const PreparedBindings& prepared);
+ 	void UnpinTableBindings(TableBindingState& state);
+ 	void RebindReusedTables(PreparedBindings& prepared);
+@@ -726,7 +725,6 @@ private:
+ 	uint64_t                              m_table_generation = 0;
+ 	std::unordered_map<const void*, TableBindingState> m_table_states;
+ 	std::vector<std::pair<uint64_t, uint64_t>>         m_table_changes;
+-	std::vector<uint32_t>                              m_table_marked;
+ 	std::vector<TableBindingState::PageSpan>           m_table_spans;
+ 	std::vector<uint32_t>                              m_table_remap;
+ 	struct ChangedTableSlot {

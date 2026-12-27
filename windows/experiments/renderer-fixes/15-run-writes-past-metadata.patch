@@ -1,0 +1,114 @@
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp b/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp
+index 72b59d7a9c42410f2fd358e1a20d6a1dda6e750d..a6d4837eab00f8bfd3cf6c25f1901ca5efa48287 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp
++++ b/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp
+@@ -5113,18 +5113,19 @@ bool TextureCache::ClearMeta(uint64_t address) {
+ 	return true;
+ }
+ 
+-bool TextureCache::CoversMeta(uint64_t address, uint64_t size) {
++TextureCache::MetaCover TextureCache::CoversMeta(uint64_t address, uint64_t size) {
+ 	std::scoped_lock lock {m_lock};
+ 	const auto       found = m_surface_metas.find(address);
+ 	if (found == m_surface_metas.end()) {
+-		return false;
++		return {};
+ 	}
+ 	const auto* owner = m_slot_images.try_get(found->second.owner);
+ 	if (owner == nullptr || owner->info.metadata.range.address != address) {
+-		return true;
++		return {.covers = true, .beyond = true};
+ 	}
+-	const auto& info = owner->info;
+-	return size >= info.metadata.range.size / std::max(info.resources.layers, 1u);
++	const auto& info  = owner->info;
++	const auto  whole = info.metadata.range.size;
++	return {.covers = size >= whole / std::max(info.resources.layers, 1u), .beyond = size > whole, .size = whole};
+ }
+ 
+ bool TextureCache::TouchMeta(uint64_t address, uint32_t slice, bool is_clear) {
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.h b/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.h
+index 4b70fa17f2c7fa748fb5405c92854927b70c76bc..3f6e720c4b27cf2c992ea51efb2b3fc981697d9a 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.h
++++ b/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.h
+@@ -136,7 +136,13 @@ public:
+ 	[[nodiscard]] bool IsMeta(uint64_t address);
+ 	[[nodiscard]] bool IsMetaCleared(uint64_t address, uint32_t slice);
+ 	[[nodiscard]] bool ClearMeta(uint64_t address);
+-	[[nodiscard]] bool CoversMeta(uint64_t address, uint64_t size);
++	// What a write of a size at an address does to the metadata that starts there.
++	struct MetaCover {
++		bool     covers = false; // all of it, or at least one layer's part
++		bool     beyond = false; // and goes on behind it, or no live image tells how large it is
++		uint64_t size   = 0;     // of the metadata; 0 when no live image tells
++	};
++	[[nodiscard]] MetaCover CoversMeta(uint64_t address, uint64_t size);
+ 	[[nodiscard]] bool TouchMeta(uint64_t address, uint32_t slice, bool is_clear);
+ 
+ 	void UnmapMemory(uint64_t address, uint64_t size);
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/renderCompute.cpp b/source/core/kyty/graphics/host_gpu/renderer/renderCompute.cpp
+index 125c1f08585d76c050ecc1675d875f2e8efee096..75aad457c61ad36ecebfdc63044eab8e23e270ff 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/renderCompute.cpp
++++ b/source/core/kyty/graphics/host_gpu/renderer/renderCompute.cpp
+@@ -488,6 +488,25 @@ static bool PrepareIndirectWriteTargets(RenderContext& context, const PreparedBi
+ 	return prepared;
+ }
+ 
++// The guest reuses memory: a buffer can start where an image that is no longer used kept its metadata. A dispatch
++// that fills such a buffer looks like a clear of the metadata, but it writes more than that, and what reads the
++// buffer needs the rest. It has to run. KYTY_RUN_PAST_METADATA=0 leaves it out, as before.
++static bool RunPastMetadata(uint64_t shader, uint64_t address, uint64_t size, uint64_t metadata) {
++	static const bool on = [] {
++		const char* value = std::getenv("KYTY_RUN_PAST_METADATA");
++		return value == nullptr || value[0] != '0';
++	}();
++	static std::atomic<uint32_t> count {0};
++	const auto                   seen = count.fetch_add(1, std::memory_order_relaxed) + 1;
++	if (seen <= 8 || (seen & (seen - 1)) == 0) {
++		::Log::WriteToConsoleAndLog(fmt::format(
++		    "[kyty-metadata] shader {:016x} writes {} bytes at {:012x}, where an image keeps {} bytes of metadata: {} "
++		    "({} so far)\n",
++		    shader, size, address, metadata, on ? "it runs" : "left out as a clear", seen));
++	}
++	return on;
++}
++
+ bool RenderExecutor::TryConsumeComputeMetaClear(const ShaderComputeInputInfo& input,
+                                                 const CommandBuffer&          buffer) {
+ 	const auto& program   = input.stage.module->info;
+@@ -507,15 +526,22 @@ bool RenderExecutor::TryConsumeComputeMetaClear(const ShaderComputeInputInfo& in
+ 	if (program.info.has_bitwise_xor) {
+ 		return false;
+ 	}
+-	bool clears = false;
++	bool                    clears = false;
++	TextureCache::MetaCover beyond;
++	GuestRange              beyond_range;
+ 	for (uint32_t i = 0; i < program.info.buffers.size(); i++) {
+ 		if (!program.info.buffers[i].written) {
+ 			continue;
+ 		}
+ 		const auto descriptor = DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[i]);
+-		if (!cache.CoversMeta(descriptor.Base48(), descriptor.GetSize())) {
++		const auto cover      = cache.CoversMeta(descriptor.Base48(), descriptor.GetSize());
++		if (!cover.covers) {
+ 			return false;
+ 		}
++		if (cover.beyond) {
++			beyond       = cover;
++			beyond_range = {descriptor.Base48(), descriptor.GetSize()};
++		}
+ 		clears = true;
+ 	}
+ 	for (uint32_t i = 0; clears && i < program.info.buffers.size(); i++) {
+@@ -525,6 +551,10 @@ bool RenderExecutor::TryConsumeComputeMetaClear(const ShaderComputeInputInfo& in
+ 			(void)cache.ClearMeta(descriptor.Base48());
+ 		}
+ 	}
++	// The metadata counts as cleared either way: a larger depth target can take the address over, and this is its clear.
++	if (beyond.beyond && RunPastMetadata(program.shader_hash, beyond_range.address, beyond_range.size, beyond.size)) {
++		return false;
++	}
+ 	return clears;
+ }
+ 

@@ -1,0 +1,151 @@
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.cpp b/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.cpp
+index af9d570d7eefbe768df496a592a1d52855cb64df..6bba19b2bc4c49c75bbab221e5c535ea2a0bd08d 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.cpp
++++ b/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.cpp
+@@ -7367,7 +7367,16 @@ void BufferCache::HostChunkWorker(std::stop_token stop) {
+ 			}
+ 		}
+ 		if (chunk != nullptr) {
+-			chunk->Import();
++			if (!chunk->Import()) {
++				// The guest is changing its mappings: let it finish, and do the other jobs first. Buffers that want
++				// this chunk keep their copies until it is Ready.
++				if (stop.stop_requested()) {
++					return;
++				}
++				std::this_thread::sleep_for(std::chrono::milliseconds(1));
++				std::lock_guard lock(m_host_chunk_mutex);
++				m_host_chunk_jobs.push_back(std::move(chunk));
++			}
+ 			continue;
+ 		}
+ 		scan.found = FindHostImportRange(scan.base, static_cast<uint64_t>(scan.host - scan.base), scan.size, scan.low,
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/cache/streamBuffer.cpp b/source/core/kyty/graphics/host_gpu/renderer/cache/streamBuffer.cpp
+index 975ecac283990918127ed7d447cc9c7619d905b8..c2a5820f302272ffa7d3dbd9e4a87a2f54871d7a 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/cache/streamBuffer.cpp
++++ b/source/core/kyty/graphics/host_gpu/renderer/cache/streamBuffer.cpp
+@@ -263,7 +263,7 @@ HostChunk::~HostChunk() {
+ 	}
+ }
+ 
+-void HostChunk::Import() noexcept {
++bool HostChunk::Import() noexcept {
+ 	const uint64_t     host_align = std::max<uint64_t>(4096u, graphics->host_pointer_alignment);
+ 	constexpr auto     Kind       = vk::ExternalMemoryHandleTypeFlagBits::eHostAllocationEXT;
+ 	vk::MemoryHostPointerPropertiesEXT host_properties {};
+@@ -272,7 +272,7 @@ void HostChunk::Import() noexcept {
+ 	    graphics->device.getMemoryHostPointerPropertiesEXT(Kind, host, &host_properties) != vk::Result::eSuccess ||
+ 	    host_properties.memoryTypeBits == 0) {
+ 		state.store(Failed, std::memory_order_release);
+-		return;
++		return true;
+ 	}
+ 	const uint32_t chosen_type = static_cast<uint32_t>(std::countr_zero(host_properties.memoryTypeBits));
+ 	if (graphics->memory_budget_ext_enabled) {
+@@ -294,7 +294,7 @@ void HostChunk::Import() noexcept {
+ 					    heap, usage, budget, limit));
+ 				}
+ 				state.store(Failed, std::memory_order_release);
+-				return;
++				return true;
+ 			}
+ 		}
+ 	}
+@@ -359,6 +359,27 @@ void HostChunk::Import() noexcept {
+ 	{
+ 		const LibKernel::Memory::ImportGuard guard(host, size);
+ 		guarded = guard.Held();
++		// KYTY_IMPORT_GUARD_RETRY=0: import without the guard when it is refused, as before.
++		// KYTY_IMPORT_GUARD_REFUSE_TEST=N (test): the first N tries of every chunk count as refused.
++		static const bool retry = [] {
++			const char* value = std::getenv("KYTY_IMPORT_GUARD_RETRY");
++			return value == nullptr || value[0] != '0';
++		}();
++		static const uint32_t refuse_test = [] {
++			const char* value = std::getenv("KYTY_IMPORT_GUARD_REFUSE_TEST");
++			return value != nullptr ? static_cast<uint32_t>(std::strtoul(value, nullptr, 10)) : 0u;
++		}();
++		if (guard.Refused() || refused < refuse_test) {
++			++refused;
++			static std::atomic<uint64_t> total {0};
++			if (const auto count = total.fetch_add(1, std::memory_order_relaxed) + 1; std::has_single_bit(count)) {
++				std::fprintf(stderr, "[alias-import] guard refused, import %s (%llu so far, try %u of this block)\n",
++				             retry ? "put off" : "made without it", static_cast<unsigned long long>(count), refused);
++			}
++			if (retry) {
++				return false;
++			}
++		}
+ 		for (int again = 0; again < repeat; ++again) {
+ 			vk::DeviceMemory extra;
+ 			if (graphics->device.allocateMemory(&allocate_info, nullptr, &extra) != vk::Result::eSuccess) break;
+@@ -404,11 +425,12 @@ void HostChunk::Import() noexcept {
+ 	}
+ 	if (result != vk::Result::eSuccess) {
+ 		state.store(Failed, std::memory_order_release);
+-		return;
++		return true;
+ 	}
+ 	memory            = imported;
+ 	memory_type_index = chosen_type;
+ 	state.store(Ready, std::memory_order_release);
++	return true;
+ }
+ 
+ vk::Buffer Buffer::CreateInChunk(GraphicContext& graphics, const HostChunk& chunk, const uint8_t* host,
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/cache/streamBuffer.h b/source/core/kyty/graphics/host_gpu/renderer/cache/streamBuffer.h
+index 8fc9e608cef69d1a5404cbe9d35e366badbbb018..ee6f8b673093637a028fa5dd237ee6f06e92f9b8 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/cache/streamBuffer.h
++++ b/source/core/kyty/graphics/host_gpu/renderer/cache/streamBuffer.h
+@@ -118,7 +118,9 @@ public:
+ 	~HostChunk();
+ 	KYTY_CLASS_NO_COPY(HostChunk);
+ 
+-	void Import() noexcept;
++	// False: nothing was imported and the chunk is still Pending, because guest writes could not be held off now.
++	// Try again later.
++	[[nodiscard]] bool Import() noexcept;
+ 	[[nodiscard]] bool Covers(const uint8_t* pointer, uint64_t bytes) const noexcept {
+ 		return pointer >= host && bytes <= size && static_cast<uint64_t>(pointer - host) <= size - bytes;
+ 	}
+@@ -131,6 +133,7 @@ public:
+ 	uint32_t         memory_type_index = 0;
+ 	std::atomic<int> state {Pending};
+ 	bool             retired = false;
++	uint32_t         refused = 0; // tries the import guard refused (import thread only)
+ };
+ 
+ class Buffer {
+diff --git a/source/core/libs/prx/libSceAgcDriver/KytyShim/include/kernel/memory.h b/source/core/libs/prx/libSceAgcDriver/KytyShim/include/kernel/memory.h
+index 43328ccd97e071d0470cf2151f03a8937f5ed09f..2b4595d67ce348710052b0c5ea1e131d0af4f34a 100644
+--- a/source/core/libs/prx/libSceAgcDriver/KytyShim/include/kernel/memory.h
++++ b/source/core/libs/prx/libSceAgcDriver/KytyShim/include/kernel/memory.h
+@@ -154,11 +154,15 @@ public:
+ 	ImportGuard& operator=(const ImportGuard&) = delete;
+ 
+ 	[[nodiscard]] bool Held() const noexcept { return m_held; }
++	// The guard is on and covers this range, but could not be taken now: the guest was changing its mappings. An
++	// import made anyway has no protection.
++	[[nodiscard]] bool Refused() const noexcept { return m_refused; }
+ 	// Imports guarded, 4 KiB pages closed for them, and writes that waited, since the start.
+ 	static void Counts(uint64_t* guards, uint64_t* pages, uint64_t* waits) noexcept;
+ 
+ private:
+-	bool m_held = false;
++	bool m_held    = false;
++	bool m_refused = false;
+ };
+ bool TryGetBackingPieces(uint64_t vaddr, uint64_t size, std::vector<std::pair<const uint8_t*, uint64_t>>& pieces);
+ bool TryGetSparseBackingPieces(uint64_t vaddr, uint64_t size, std::vector<std::pair<const uint8_t*, uint64_t>>& pieces);
+diff --git a/source/core/libs/prx/libSceAgcDriver/KytyShim/src/MemoryBacking.cpp b/source/core/libs/prx/libSceAgcDriver/KytyShim/src/MemoryBacking.cpp
+index 088f1af6c7830e6c64cb8a175b0087e0a9314270..6ca80765fe0cd79666ff86609a0b33e709768f37 100644
+--- a/source/core/libs/prx/libSceAgcDriver/KytyShim/src/MemoryBacking.cpp
++++ b/source/core/libs/prx/libSceAgcDriver/KytyShim/src/MemoryBacking.cpp
+@@ -1123,6 +1123,7 @@ ImportGuard::ImportGuard(const uint8_t* host, uint64_t size) noexcept {
+ 	}
+ 	m_held = calls.begin(offset, static_cast<std::size_t>(size));
+ 	if (!m_held) {
++		m_refused = true;
+ 		g_import_end.store(0);
+ 		g_import_first.store(0);
+ 		g_import_gate.unlock();

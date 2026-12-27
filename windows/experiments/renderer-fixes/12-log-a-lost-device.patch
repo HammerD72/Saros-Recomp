@@ -1,0 +1,361 @@
+diff --git a/source/core/kyty/graphics/host_gpu/graphicContext.h b/source/core/kyty/graphics/host_gpu/graphicContext.h
+index b1ebaa10fe1f56ddefb3c28b8acfef1b29912686..9a8a408647431c7aa86ecb9676bf68051ac98ad7 100644
+--- a/source/core/kyty/graphics/host_gpu/graphicContext.h
++++ b/source/core/kyty/graphics/host_gpu/graphicContext.h
+@@ -29,6 +29,7 @@ struct GraphicContext {
+ 	VmaAllocator                       allocator                             = nullptr;
+ 	bool                               memory_budget_ext_enabled             = false;
+ 	bool                               external_memory_host_enabled          = false;
++	bool                               device_fault_enabled                  = false;
+ 	vk::DeviceSize                     host_pointer_alignment                = 4096;
+ 	vk::DriverId                       driver_id                             = {};
+ 	bool                               compute_subgroup_size_control_enabled = false;
+@@ -148,6 +149,10 @@ struct GraphicContext {
+ 	[[nodiscard]] bool CreateAllocator();
+ 	void               DestroyAllocator();
+ 	void               LogMemoryBudget() const;
++	// After a call failed because the device is lost (nothing for another result): how full the memory
++	// was and what the driver recorded. Prints it once. Other threads that notice the loss wait for it,
++	// so that none of them ends the process before it is written.
++	void               LogLostDevice(vk::Result result) const;
+ 	[[nodiscard]] bool CanReportMemoryUsage() const noexcept { return memory_budget_ext_enabled; }
+ 	[[nodiscard]] uint64_t GetDeviceMemoryUsage() const;
+ 	[[nodiscard]] uint64_t GetTotalMemoryBudget() const;
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.cpp b/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.cpp
+index 6bba19b2bc4c49c75bbab221e5c535ea2a0bd08d..0120054b90fdfe4d12c18f832692d117362522dc 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.cpp
++++ b/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.cpp
+@@ -3436,8 +3436,10 @@ void BufferCache::FinishReadbackQueueRead(ReadbackQueueRead& read) {
+ 	const auto submitted_at = census ? SteadyNs() : 0;
+ 	{
+ 		std::lock_guard lock(m_readback_queue_mutex);
+-		if (m_graphics.readback_queue.submit(1, &submit, queue.fence) != vk::Result::eSuccess) {
+-			EXIT("BufferCache: readback queue submission failed\n");
++		if (const auto result = m_graphics.readback_queue.submit(1, &submit, queue.fence);
++		    result != vk::Result::eSuccess) {
++			m_scheduler.GetMasterSemaphore().LogFailure(result);
++			EXIT("BufferCache: readback queue submission failed: %s\n", vk::to_string(result).c_str());
+ 		}
+ 	}
+ 	struct CensusAtEnd {
+@@ -3495,8 +3497,12 @@ void BufferCache::FinishReadbackQueueRead(ReadbackQueueRead& read) {
+ 			Common::SpinPause();
+ 		}
+ 	}
+-	if (!signalled && device.waitForFences(1, &queue.fence, VK_TRUE, UINT64_MAX) != vk::Result::eSuccess) {
+-		EXIT("BufferCache: readback queue wait failed\n");
++	if (!signalled) {
++		if (const auto result = device.waitForFences(1, &queue.fence, VK_TRUE, UINT64_MAX);
++		    result != vk::Result::eSuccess) {
++			m_scheduler.GetMasterSemaphore().LogFailure(result);
++			EXIT("BufferCache: readback queue wait failed: %s\n", vk::to_string(result).c_str());
++		}
+ 	}
+ 	read.ticket->AdvanceState(ReadbackTicket::CopyDone);
+ 	m_scheduler.WaitPriorityOperations(read.needed);
+@@ -6187,8 +6193,10 @@ bool BufferCache::DownloadOnReadbackQueue(Buffer& buffer, std::span<const vk::Bu
+ 	submit.pCommandBuffers    = &command;
+ 	{
+ 		std::lock_guard lock(m_readback_queue_mutex);
+-		if (m_graphics.readback_queue.submit(1, &submit, m_readback.fence) != vk::Result::eSuccess) {
+-			EXIT("BufferCache: readback queue submission failed\n");
++		if (const auto result = m_graphics.readback_queue.submit(1, &submit, m_readback.fence);
++		    result != vk::Result::eSuccess) {
++			m_scheduler.GetMasterSemaphore().LogFailure(result);
++			EXIT("BufferCache: readback queue submission failed: %s\n", vk::to_string(result).c_str());
+ 		}
+ 	}
+ 	for (;;) {
+@@ -6197,6 +6205,7 @@ bool BufferCache::DownloadOnReadbackQueue(Buffer& buffer, std::span<const vk::Bu
+ 			break;
+ 		}
+ 		if (status != vk::Result::eNotReady) {
++			m_scheduler.GetMasterSemaphore().LogFailure(status);
+ 			EXIT("BufferCache: readback queue wait failed: %s\n", vk::to_string(status).c_str());
+ 		}
+ 		Common::SpinPause();
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/commandScheduler.cpp b/source/core/kyty/graphics/host_gpu/renderer/commandScheduler.cpp
+index d5e200027d3dfde85321727f6ab59853d09b384e..89857d140b192ee5d08b8fab322681e34e8a7d25 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/commandScheduler.cpp
++++ b/source/core/kyty/graphics/host_gpu/renderer/commandScheduler.cpp
+@@ -1126,6 +1126,7 @@ void CommandScheduler::QueueSubmit(const vk::CommandBuffer* buffers, uint32_t bu
+ 	Common::DebugCounters::Add(Common::DebugCounters::Counter::QueueSubmits);
+ 
+ 	if (result != vk::Result::eSuccess) {
++		m_master.LogFailure(result);
+ 		EXIT("vkQueueSubmit failed: %s, tick=%" PRIu64 "\n", vk::to_string(result).c_str(), tick);
+ 	}
+ 	if (buffer_count != 0) {
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/masterSemaphore.cpp b/source/core/kyty/graphics/host_gpu/renderer/masterSemaphore.cpp
+index 296e0c80f52102fb6fc4f20b195947682bf69aee..fadbd29beed006ec36e29457c2e355ae7a8d5847 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/masterSemaphore.cpp
++++ b/source/core/kyty/graphics/host_gpu/renderer/masterSemaphore.cpp
+@@ -6,10 +6,13 @@
+ #include "common/debugCounters.h"
+ #include "graphics/host_gpu/graphicContext.h"
+ 
++#include <cstdio>
++#include <mutex>
++#include <utility>
++
+ #if defined(ANYPS5_KYTY)
+ #include <algorithm>
+ #include <cinttypes>
+-#include <cstdio>
+ #endif
+ #if defined(ANYPS5_KYTY) && defined(_WIN32)
+ #include "graphics/host_gpu/renderer/cache/execReadTrace.h"
+@@ -83,6 +86,10 @@ void MasterSemaphore::ReportStall(uint64_t tick) {
+ 	             "[kyty] the GPU has not reached tick %" PRIu64 " in 10 s (it is at %" PRIu64 ", %" PRIu64
+ 	             " ticks issued after it): the GPU stopped, look for an NVIDIA Xid in dmesg\n",
+ 	             tick, reached, CurrentTick() - 1 - reached);
++	LogUnfinishedWork(reached, "[kyty]");
++}
++
++void MasterSemaphore::LogUnfinishedWork(uint64_t reached, const char* tag) const {
+ 	std::array<uint64_t, 24> shaders {};
+ 	size_t                   count = 0;
+ 	const auto               next  = m_work_next.load(std::memory_order_relaxed);
+@@ -96,7 +103,7 @@ void MasterSemaphore::ReportStall(uint64_t tick) {
+ 			shaders[count++] = shader;
+ 		}
+ 	}
+-	std::fprintf(stderr, "[kyty] compute shaders of the unfinished tick %" PRIu64 ", last first:", reached + 1);
++	std::fprintf(stderr, "%s compute shaders of the unfinished tick %" PRIu64 ", last first:", tag, reached + 1);
+ 	for (size_t i = 0; i < count; i++) {
+ 		std::fprintf(stderr, " 0x%016" PRIx64, shaders[i]);
+ 	}
+@@ -120,10 +127,42 @@ MasterSemaphore::~MasterSemaphore() {
+ 	m_graphics.device.destroySemaphore(m_semaphore, nullptr);
+ }
+ 
++void MasterSemaphore::LogFailure(vk::Result result) const {
++	if (result != vk::Result::eErrorDeviceLost) {
++		return;
++	}
++	static std::mutex      mutex;
++	const std::scoped_lock lock {mutex};
++	if (std::exchange(m_failure_logged, true)) {
++		return;
++	}
++	m_graphics.LogLostDevice(result);
++#if defined(ANYPS5_KYTY)
++	if (m_work_next.load(std::memory_order_relaxed) != 0) {
++		// The semaphore still tells how far the GPU came, unless the driver has already set it to its end.
++		uint64_t reached = 0;
++		if (m_graphics.device.getSemaphoreCounterValue(m_semaphore, &reached) != vk::Result::eSuccess ||
++		    reached < KnownGpuTick() || reached >= CurrentTick()) {
++			reached = KnownGpuTick();
++		}
++		LogUnfinishedWork(reached, "[lost-device]");
++	}
++#endif
++	std::fflush(stderr);
++}
++
++void MasterSemaphore::Failed(const char* call, vk::Result result, uint64_t tick) {
++	LogFailure(result);
++	EXIT("%s failed: %s (tick %llu, the GPU was seen at %llu)\n", call, vk::to_string(result).c_str(),
++	     static_cast<unsigned long long>(tick), static_cast<unsigned long long>(KnownGpuTick()));
++}
++
+ void MasterSemaphore::Refresh() {
+ 	uint64_t   counter = 0;
+ 	const auto result  = m_graphics.device.getSemaphoreCounterValue(m_semaphore, &counter);
+-	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
++	if (result != vk::Result::eSuccess) {
++		Failed("vkGetSemaphoreCounterValue", result, KnownGpuTick() + 1);
++	}
+ 
+ 	auto known = m_gpu_tick.load(std::memory_order_acquire);
+ 	while (known < counter &&
+@@ -207,14 +246,9 @@ void MasterSemaphore::WaitImpl(uint64_t tick, bool urgent) {
+ #else
+ 	const auto result = m_graphics.device.waitSemaphores(&wait_info, UINT64_MAX);
+ #endif
+-#if defined(ANYPS5_KYTY)
+ 	if (result != vk::Result::eSuccess) {
+-		std::fprintf(stderr, "[kyty] waitSemaphores failed: result=%d tick=%" PRIu64 "\n",
+-		             static_cast<int>(result), tick);
+-		ReportStall(tick);
++		Failed("vkWaitSemaphores", result, tick);
+ 	}
+-#endif
+-	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
+ 	Refresh();
+ }
+ 
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/masterSemaphore.h b/source/core/kyty/graphics/host_gpu/renderer/masterSemaphore.h
+index 6c4a2d3718072a2dc85ba0a583e93742cb8a8a8c..d273960b212bb929518162ab601f66490829443f 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/masterSemaphore.h
++++ b/source/core/kyty/graphics/host_gpu/renderer/masterSemaphore.h
+@@ -43,6 +43,9 @@ public:
+ 
+ 	void Refresh();
+ 	void Wait(uint64_t tick);
++	// After a call failed. When the device is lost, the log gets what the driver knows about it and the compute
++	// shaders of the submission that did not finish. Other threads that fail as well wait until that is written.
++	void LogFailure(vk::Result result) const;
+ 	// A wait that should not make the recorder submit held command buffers early (threads that only run
+ 	// callbacks after GPU completion); see KYTY_BATCH_SUBMITS.
+ 	void WaitBackground(uint64_t tick);
+@@ -88,6 +91,8 @@ private:
+ 	std::atomic<WakeHook> m_want_hook {nullptr};
+ 	void*                 m_want_ctx = nullptr;
+ 	void                  WaitImpl(uint64_t tick, bool urgent);
++	[[noreturn]] void     Failed(const char* call, vk::Result result, uint64_t tick);
++	mutable bool          m_failure_logged = false;
+ #if defined(ANYPS5_KYTY)
+ 	struct Work {
+ 		std::atomic<uint64_t> tick {0};
+@@ -96,6 +101,7 @@ private:
+ 	std::array<Work, 512> m_work {};
+ 	std::atomic<uint32_t> m_work_next {0};
+ 	void ReportStall(uint64_t tick);
++	void LogUnfinishedWork(uint64_t reached, const char* tag) const;
+ #endif
+ };
+ 
+diff --git a/source/core/kyty/graphics/host_gpu/vma.cpp b/source/core/kyty/graphics/host_gpu/vma.cpp
+index f10cc29cfe22ec3826b5b22f72d0b0675d3e7068..d997bd19e17ba5f2124865f917b09918430893fe 100644
+--- a/source/core/kyty/graphics/host_gpu/vma.cpp
++++ b/source/core/kyty/graphics/host_gpu/vma.cpp
+@@ -21,6 +21,7 @@
+ 
+ #include <algorithm>
+ #include <cinttypes>
++#include <cstdio>
+ #include <condition_variable>
+ #include <mutex>
+ #include <thread>
+@@ -197,6 +198,65 @@ void GraphicContext::LogMemoryBudget() const {
+ 	}
+ }
+ 
++void GraphicContext::LogLostDevice(vk::Result result) const {
++	if (result != vk::Result::eErrorDeviceLost) {
++		return;
++	}
++	static std::mutex      mutex;
++	static bool            printed = false;
++	const std::scoped_lock lock {mutex};
++	if (printed || device == nullptr) {
++		return;
++	}
++	printed = true;
++	if (allocator != nullptr) {
++		const auto& properties = physical_device_memory_properties;
++		VmaBudget   budgets[VK_MAX_MEMORY_HEAPS] {};
++		vmaGetHeapBudgets(allocator, budgets);
++		for (uint32_t i = 0; i < properties.memoryHeapCount; i++) {
++			const bool device_local =
++			    static_cast<bool>(properties.memoryHeaps[i].flags & vk::MemoryHeapFlagBits::eDeviceLocal);
++			std::fprintf(stderr, "[lost-device] %s memory (heap %u): %llu of %llu MiB in use\n",
++			             device_local ? "video" : "shared", i,
++			             static_cast<unsigned long long>(budgets[i].usage >> 20u),
++			             static_cast<unsigned long long>(budgets[i].budget >> 20u));
++		}
++	}
++	vk::DeviceFaultCountsEXT counts {};
++	if (!device_fault_enabled || device.getFaultInfoEXT(&counts, nullptr) != vk::Result::eSuccess) {
++		std::fprintf(stderr, "[lost-device] the driver gives no record of the fault\n");
++		std::fflush(stderr);
++		return;
++	}
++	counts.vendorBinarySize = 0;
++	std::vector<vk::DeviceFaultAddressInfoEXT> addresses(counts.addressInfoCount);
++	std::vector<vk::DeviceFaultVendorInfoEXT>  vendors(counts.vendorInfoCount);
++	vk::DeviceFaultInfoEXT                     info {};
++	info.pAddressInfos = addresses.empty() ? nullptr : addresses.data();
++	info.pVendorInfos  = vendors.empty() ? nullptr : vendors.data();
++	if (const auto fault = device.getFaultInfoEXT(&counts, &info);
++	    fault != vk::Result::eSuccess && fault != vk::Result::eIncomplete) {
++		std::fprintf(stderr, "[lost-device] the driver gives no record of the fault\n");
++		std::fflush(stderr);
++		return;
++	}
++	// Without an address the GPU did not fault on memory: it hung, or the driver itself failed.
++	std::fprintf(stderr, "[lost-device] the driver's record: \"%s\", %u address(es), %u vendor record(s)\n",
++	             info.description.data(), counts.addressInfoCount, counts.vendorInfoCount);
++	for (uint32_t i = 0; i < counts.addressInfoCount && i < addresses.size(); i++) {
++		std::fprintf(stderr, "[lost-device] %s at %#llx (to within %#llx bytes)\n",
++		             vk::to_string(addresses[i].addressType).c_str(),
++		             static_cast<unsigned long long>(addresses[i].reportedAddress),
++		             static_cast<unsigned long long>(addresses[i].addressPrecision));
++	}
++	for (uint32_t i = 0; i < counts.vendorInfoCount && i < vendors.size(); i++) {
++		std::fprintf(stderr, "[lost-device] vendor record \"%s\", code %#llx, data %#llx\n",
++		             vendors[i].description.data(), static_cast<unsigned long long>(vendors[i].vendorFaultCode),
++		             static_cast<unsigned long long>(vendors[i].vendorFaultData));
++	}
++	std::fflush(stderr);
++}
++
+ uint64_t GraphicContext::GetDeviceMemoryUsage() const {
+ 	if (!CanReportMemoryUsage() || allocator == nullptr) {
+ 		return 0;
+diff --git a/source/core/kyty/graphics/presentation/window/swapchain.cpp b/source/core/kyty/graphics/presentation/window/swapchain.cpp
+index 13ab4a88fd88949527d7529e41b706d5ef0c863a..4c194ad516ca1b3a120da4a2b911000c5c7499fe 100644
+--- a/source/core/kyty/graphics/presentation/window/swapchain.cpp
++++ b/source/core/kyty/graphics/presentation/window/swapchain.cpp
+@@ -699,7 +699,9 @@ Swapchain::Status Swapchain::AcquireNextImage(CommandScheduler& scheduler) {
+ 		case vk::Result::eErrorSurfaceLostKHR:
+ 			LOGF("vkAcquireNextImageKHR returned vk::Result::eErrorSurfaceLostKHR\n");
+ 			return Status::SurfaceLost;
+-		default: EXIT("vkAcquireNextImageKHR failed: %s\n", vk::to_string(result).c_str());
++		default:
++			m_window.graphic_ctx.LogLostDevice(result);
++			EXIT("vkAcquireNextImageKHR failed: %s\n", vk::to_string(result).c_str());
+ 	}
+ 	return Status::Success;
+ }
+@@ -1584,7 +1586,9 @@ Swapchain::Status Swapchain::Present() {
+ 		case vk::Result::eErrorSurfaceLostKHR:
+ 			LOGF("vkQueuePresentKHR returned vk::Result::eErrorSurfaceLostKHR\n");
+ 			return Status::SurfaceLost;
+-		default: EXIT("vkQueuePresentKHR failed: %s\n", vk::to_string(result).c_str());
++		default:
++			m_window.graphic_ctx.LogLostDevice(result);
++			EXIT("vkQueuePresentKHR failed: %s\n", vk::to_string(result).c_str());
+ 	}
+ 	NotePresentGap();
+ 	m_frame_index = (m_frame_index + 1u) % static_cast<uint32_t>(m_images.size());
+diff --git a/source/core/kyty/graphics/presentation/window/vulkanWindow.cpp b/source/core/kyty/graphics/presentation/window/vulkanWindow.cpp
+index f3632f9a3b2ccd1f009286aaf8e3b8656476cab9..b220420305f6be23ea95c4a554394292a31804e6 100644
+--- a/source/core/kyty/graphics/presentation/window/vulkanWindow.cpp
++++ b/source/core/kyty/graphics/presentation/window/vulkanWindow.cpp
+@@ -536,6 +536,20 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
+ 		add(VK_AMD_SHADER_INFO_EXTENSION_NAME);
+ 	}
+ 
++	// What the driver recorded about a lost device goes into the log (GraphicContext::LogLostDevice).
++	// KYTY_DEVICE_FAULT=0 leaves the extension off.
++	const char* const                  device_fault_setting = std::getenv("KYTY_DEVICE_FAULT");
++	vk::PhysicalDeviceFaultFeaturesEXT device_fault {};
++	if ((device_fault_setting == nullptr || device_fault_setting[0] != '0') &&
++	    HasExtension(available_extensions, VK_EXT_DEVICE_FAULT_EXTENSION_NAME)) {
++		vk::PhysicalDeviceFeatures2 query {};
++		query.pNext = &device_fault;
++		physical_device.getFeatures2(&query);
++	}
++	graphics.device_fault_enabled =
++	    device_fault.deviceFault == VK_TRUE && add(VK_EXT_DEVICE_FAULT_EXTENSION_NAME);
++	LOGF("Vulkan device fault record: %s\n", graphics.device_fault_enabled ? "true" : "false");
++
+ 	auto features12                     = WindowContext::RequiredVulkan12Features();
+ 	features12.shaderSharedInt64Atomics = supported12.shaderSharedInt64Atomics;
+ 	features12.samplerFilterMinmax      = supported12.samplerFilterMinmax;
+@@ -832,6 +846,13 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
+ 		device_info.pNext     = &library_enabled;
+ 	}
+ #endif
++	vk::PhysicalDeviceFaultFeaturesEXT fault_enabled {};
++	fault_enabled.deviceFault = VK_TRUE;
++	if (graphics.device_fault_enabled) {
++		auto& device_info   = create.get<vk::DeviceCreateInfo>();
++		fault_enabled.pNext = const_cast<void*>(device_info.pNext);
++		device_info.pNext   = &fault_enabled;
++	}
+ 	vk::Device device = nullptr;
+ 	RequireVulkanSuccess(physical_device.createDevice(&create.get(), nullptr, &device),
+ 	                     "vkCreateDevice");

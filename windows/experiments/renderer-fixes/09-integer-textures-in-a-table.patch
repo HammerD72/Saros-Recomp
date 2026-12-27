@@ -1,0 +1,114 @@
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/pipeline/descriptors.cpp b/source/core/kyty/graphics/host_gpu/renderer/pipeline/descriptors.cpp
+index d6696316d4ff1b318bbc35d1a38067e9048bc1cc..9e43d0fb08687c97d80a5e309488df1908c8aa82 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/pipeline/descriptors.cpp
++++ b/source/core/kyty/graphics/host_gpu/renderer/pipeline/descriptors.cpp
+@@ -1010,8 +1010,10 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
+ TextureBinding RenderExecutor::ResolveTableTexture(
+     const ShaderRecompiler::IR::ImageResource&   root,
+     const ShaderRecompiler::IR::DescriptorValue& value, GuestRange* examined) {
+-	if (ShaderRecompiler::IR::ImageTableSlotCompatible(root, value)) {
+-		auto texture = ResolveTexture(root, value, true, examined);
++	auto slot = value;
++	ShaderRecompiler::IR::ViewIntegersAsFloats(root, slot);
++	if (ShaderRecompiler::IR::ImageTableSlotCompatible(root, slot)) {
++		auto texture = ResolveTexture(root, slot, true, examined);
+ 		if (texture.image_id) {
+ 			return texture;
+ 		}
+@@ -1141,10 +1143,14 @@ RenderExecutor::ResolveTableElement(TableResolution&
+ 		}
+ 		element.backing_checkable = data.Valid();
+ 		element.backing_readable  = element.backing_checkable && TableElementBackingReadable(element);
+-	} else if (!ShaderRecompiler::IR::ImageTableSlotCompatible(table.root, value)) {
+-		element.permanent = true;
+ 	} else {
+-		element.range = examined;
++		auto slot = value;
++		ShaderRecompiler::IR::ViewIntegersAsFloats(table.root, slot);
++		if (!ShaderRecompiler::IR::ImageTableSlotCompatible(table.root, slot)) {
++			element.permanent = true;
++		} else {
++			element.range = examined;
++		}
+ 	}
+ 	return element;
+ }
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/pipeline/imageHeap.cpp b/source/core/kyty/graphics/host_gpu/renderer/pipeline/imageHeap.cpp
+index 8c5d134c2a342a6aa024834fae04e08063d53cb3..7edcb9c099beebad2f2cf49d18978510c13f0be2 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/pipeline/imageHeap.cpp
++++ b/source/core/kyty/graphics/host_gpu/renderer/pipeline/imageHeap.cpp
+@@ -527,6 +527,9 @@ void ImageHeap::UpdateProbe(View& view, uint32_t offset) {
+ 		std::copy_n(words.begin() + offset, std::min<size_t>(profile.r128 ? 4u : 8u, remaining),
+ 		            key.value.dwords.begin());
+ 	}
++	if (m_table_profiles[view.profile]) {
++		IR::ViewIntegersAsFloats(profile, key.value);
++	}
+ 	if (const auto existing = view.slots[offset] & ElementMask;
+ 	    existing != 0u && m_elements[existing].state == State::Live &&
+ 	    m_elements[existing].key == key) {
+diff --git a/source/core/kyty/graphics/shader/recompiler/ir/passes/ResourceMaterialization.cpp b/source/core/kyty/graphics/shader/recompiler/ir/passes/ResourceMaterialization.cpp
+index a975fb19cf9ab5d8301aa99d8f96dea4290780c6..ba2977ed572badc499fc6cf972222e9e7e6c4ea7 100644
+--- a/source/core/kyty/graphics/shader/recompiler/ir/passes/ResourceMaterialization.cpp
++++ b/source/core/kyty/graphics/shader/recompiler/ir/passes/ResourceMaterialization.cpp
+@@ -1545,6 +1545,47 @@ bool MaterializeImageTableHeap(const ResourcePlan& program,
+ 
+ }
+ 
++// A table has one declaration for all the textures that its keys name, and that is a float one: it is
++// made before any of them is read. A texture of 32-bit integers is still the shader's to load. Through
++// the float format of the same width a texel load gives the bits of the integer, and those are what the
++// guest's load leaves in the registers.
++//
++// Saros reads the page tables of its sparse volume textures this way, with keys into its table of all
++// textures. Refused for their numeric class they were empty, so every page read as page 0, and each
++// such volume was drawn as a flat box of whatever its atlas holds there.
++//
++// Only the stored channels come out right: one that the T# sets to 1 reads as the bits of 1.0f.
++// KYTY_TABLE_INTEGER_TEXTURES=0 leaves these textures empty, as before.
++void ViewIntegersAsFloats(const ImageResource& root, DescriptorValue& descriptor) {
++	using Format = Prospero::BufferFormat;
++	auto floats  = Format::kInvalid;
++	switch (static_cast<Format>((descriptor.dwords[1] >> 20u) & 0x1ffu)) {
++		case Format::k32UInt:
++		case Format::k32SInt: floats = Format::k32Float; break;
++		case Format::k32_32UInt:
++		case Format::k32_32SInt: floats = Format::k32_32Float; break;
++		case Format::k32_32_32_32UInt:
++		case Format::k32_32_32_32SInt: floats = Format::k32_32_32_32Float; break;
++		default: return;
++	}
++	static const bool enabled = [] {
++		const char* value = std::getenv("KYTY_TABLE_INTEGER_TEXTURES");
++		return value == nullptr || value[0] != '0';
++	}();
++	const auto tile = static_cast<Prospero::TileMode>((descriptor.dwords[3] >> 20u) & 0x1fu);
++	if (!enabled || root.numeric_class != Prospero::TextureNumericClass::Float || root.depth_compare ||
++	    tile == Prospero::TileMode::kDepth || !HasImageDescriptorType(descriptor.dwords[3])) {
++		return;
++	}
++	static std::atomic<uint64_t> served {0};
++	if (const auto count = served.fetch_add(1, std::memory_order_relaxed) + 1; std::has_single_bit(count)) {
++		std::fprintf(stderr, "[kyty-image-table] integer texture read through its float view: count=%llu T# %08x %08x %08x %08x\n",
++		             static_cast<unsigned long long>(count), descriptor.dwords[0], descriptor.dwords[1], descriptor.dwords[2],
++		             descriptor.dwords[3]);
++	}
++	descriptor.dwords[1] = (descriptor.dwords[1] & ~(0x1ffu << 20u)) | (static_cast<uint32_t>(floats) << 20u);
++}
++
+ bool ImageTableSlotCompatible(const ImageResource& root, const DescriptorValue& descriptor) {
+ 	if (NullImageDescriptor(descriptor) || !ValidImageDescriptor(descriptor, root.r128) ||
+ 	    DescriptorIsCube(descriptor) != root.cube) {
+diff --git a/source/core/kyty/graphics/shader/recompiler/ir/passes/ResourceMaterialization.h b/source/core/kyty/graphics/shader/recompiler/ir/passes/ResourceMaterialization.h
+index 4667b9d4b3e00dca3645cfa004a9c5e691c78819..eb89a9a82cf5e18b34021b527dd68170bc73f0ee 100644
+--- a/source/core/kyty/graphics/shader/recompiler/ir/passes/ResourceMaterialization.h
++++ b/source/core/kyty/graphics/shader/recompiler/ir/passes/ResourceMaterialization.h
+@@ -70,6 +70,8 @@ bool SpecializeDirectResources(const ResourcePlan& program, ResourceSnapshot& sn
+                                ResourceSpecialization& specialization);
+ 
+ bool ImageTableSlotCompatible(const ImageResource& root, const DescriptorValue& descriptor);
++// Gives a texture of 32-bit integers in a table of float textures the float format that shows its bits.
++void ViewIntegersAsFloats(const ImageResource& root, DescriptorValue& descriptor);
+ 
+ void ApplyResourceSpecialization(Program& program, const ResourceSpecialization& specialization);
+ 

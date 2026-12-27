@@ -1,0 +1,35 @@
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp b/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp
+index 218ff9f140508e3e39daf8f4690409d53d0fce96..17eb68c025559489dfdb84993e771acf481de61a 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp
++++ b/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp
+@@ -2821,13 +2821,20 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
+ 	uint8_t first_code = 0;
+ 	bool same_code = true;
+ 	thread_local std::vector<uint8_t> bytes;
++	// A T# can name metadata in memory the game has unmapped: an entry left in a table when its heap was freed. The
++	// console would fault on it, so nothing samples such a texture there. It has no clear to apply.
++	const auto unmapped = [](uint64_t address) {
++		Common::HackNotice::Report("color metadata in unmapped memory read as no clear",
++		                           "TextureCache::MaterializeColorClear", 0, address);
++		return false;
++	};
+ 	// A slice whose metadata block holds one clear code in every byte is fast-cleared: its texels read as the
+ 	// clear colour whatever the pixel plane holds.
+ 	const auto slice_clear = [&](uint32_t slice, uint8_t& code, vk::ClearValue& clear) {
+ 		const auto address = run(slice);
+ 		code = 0;
+ 		if (!LibKernel::Memory::TryReadBacking(address, &code, sizeof(code))) {
+-			EXIT("TextureCache: failed to read color metadata backing\n");
++			return unmapped(address);
+ 		}
+ 		if (!DecodeColorClear(desc, code, clear.color)) {
+ 			return false;
+@@ -2856,7 +2863,7 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
+ 		}
+ 		bytes.resize(mip.size);
+ 		if (!LibKernel::Memory::TryReadBacking(address, bytes.data(), bytes.size())) {
+-			EXIT("TextureCache: failed to read color metadata slice\n");
++			return unmapped(address);
+ 		}
+ 		return all_same_byte(bytes.data(), bytes.size(), code);
+ 	};

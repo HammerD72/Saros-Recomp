@@ -1,0 +1,173 @@
+diff --git a/source/core/kyty/graphics/host_gpu/regionManager.h b/source/core/kyty/graphics/host_gpu/regionManager.h
+index 8d183ca8ad39c6607297f0e204f3f75d493a43f3..08d2cc2e800640c19bd23a02cf7e731252de8994 100644
+--- a/source/core/kyty/graphics/host_gpu/regionManager.h
++++ b/source/core/kyty/graphics/host_gpu/regionManager.h
+@@ -64,10 +64,36 @@ public:
+ 			WakeSleeper();
+ 		}
+ 	}
++	// Gives up where lock() would go to sleep.
++	[[nodiscard]] bool TryLockSpinning() noexcept {
++		const auto thread = CurrentThread();
++		for (uint32_t round = 0;; round++) {
++			if (m_state.load(std::memory_order_relaxed) == 0 &&
++			    m_state.exchange(1, std::memory_order_acquire) == 0) {
++				m_owner.store(thread, std::memory_order_relaxed);
++				return true;
++			}
++			EXIT_NOT_IMPLEMENTED(m_owner.load(std::memory_order_relaxed) == thread);
++			if (round == SpinRounds) {
++				return false;
++			}
++			Relax();
++		}
++	}
+ 
+ private:
+ 	static constexpr uint32_t SpinRounds = 4096;
+ 
++	static void Relax() noexcept {
++#if defined(__x86_64__) || defined(_M_X64)
++		_mm_pause();
++#elif defined(_M_ARM64)
++		__yield();
++#elif defined(__aarch64__)
++		asm volatile("yield");
++#endif
++	}
++
+ #if defined(_MSC_VER) && !defined(__clang__)
+ 	__declspec(noinline)
+ #else
+@@ -78,13 +104,7 @@ private:
+ 		for (uint32_t round = 0;; round++) {
+ 			EXIT_NOT_IMPLEMENTED(m_owner.load(std::memory_order_relaxed) == thread);
+ 			if (round < SpinRounds || own_core) {
+-#if defined(__x86_64__) || defined(_M_X64)
+-				_mm_pause();
+-#elif defined(_M_ARM64)
+-				__yield();
+-#elif defined(__aarch64__)
+-				asm volatile("yield");
+-#endif
++				Relax();
+ 			} else {
+ 				m_sleepers.fetch_add(1, std::memory_order_seq_cst);
+ 				SleepWhileHeld();
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp b/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp
+index 003afec1b4648bbc4e2418ac2f24b67a5234a0b4..151903a06eb1e434cb4c6f705ed5f92d85e5287d 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp
++++ b/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp
+@@ -1197,6 +1197,21 @@ void TextureCache::DisarmLazyReadback(Image& image) {
+ 	m_page_manager.UpdatePageWatchers<false, true>(begin, end - begin);
+ }
+ 
++// Whether a completion leaves an invalidation to the GPU thread instead of waiting for it (InvalidateFromCompletion).
++// KYTY_DEFER_INVALIDATION=0 waits there as everywhere else, to compare.
++static bool DefersInvalidation() {
++	static const bool on = [] {
++		const char* value = std::getenv("KYTY_DEFER_INVALIDATION");
++		return value == nullptr || value[0] != '0';
++	}();
++	return on;
++}
++
++bool TextureCache::ReadbackArmedIn(const Image& image, uint64_t address, uint64_t size) noexcept {
++	return image.readback_begin != 0 && image.readback_begin < address + size &&
++	       address < image.readback_end;
++}
++
+ void TextureCache::FlushLazyReadback(uint64_t address, uint64_t size) {
+ 	if (m_lazy_images.load(std::memory_order_relaxed) == 0) {
+ 		return;
+@@ -1207,8 +1222,7 @@ void TextureCache::FlushLazyReadback(uint64_t address, uint64_t size) {
+ 		const auto page_begin = Common::AlignDown(address, TRACKER_PAGE_SIZE);
+ 		const auto page_end   = Common::AlignUp(address + size, TRACKER_PAGE_SIZE);
+ 		ForEachImageInRegion(page_begin, page_end - page_begin, [&](ImageId id, Image& image) {
+-			if (image.readback_begin != 0 && image.readback_begin < address + size &&
+-			    address < image.readback_end) {
++			if (ReadbackArmedIn(image, address, size)) {
+ 				armed.emplace_back(id, image.serial);
+ 			}
+ 		});
+@@ -4865,10 +4879,64 @@ bool TextureCache::InvalidateMemory(uint64_t address, uint64_t size) {
+ 	    !m_registered_pages.Any(pages.first, pages.last_exclusive)) {
+ 		return false;
+ 	}
++	if (DefersInvalidation() && CommandScheduler::InDeferredOperation() && !GuestGpu::IsGpuThread() &&
++	    !m_scheduler.Context().GetGpu().IsStopping()) {
++		return InvalidateFromCompletion(address, size);
++	}
+ 	FlushLazyReadback(address, size);
+ 	std::scoped_lock lock {m_lock};
+-	const auto       page_begin = Common::AlignDown(address, TRACKER_PAGE_SIZE);
+-	const auto       page_end   = Common::AlignUp(address + size, TRACKER_PAGE_SIZE);
++	return InvalidateLocked(address, size);
++}
++
++// A write that waits for the GPU to complete the work before it runs on the priority operations thread. The GPU
++// thread waits for that thread while it holds m_lock (a read-back waiting for room in the download buffer) and
++// while it reads back the images that FlushLazyReadback asks it for. If the write waited for either, neither
++// thread would ever go on, and no frame would be rendered again. So it takes the lock only when that is free soon,
++// and leaves the rest to the GPU thread without waiting for it.
++bool TextureCache::InvalidateFromCompletion(uint64_t address, uint64_t size) {
++	bool armed    = false;
++	bool modified = false;
++	if (m_lock.TryLockSpinning()) {
++		std::unique_lock lock {m_lock, std::adopt_lock};
++		if (m_lazy_images.load(std::memory_order_relaxed) != 0) {
++			const auto page_begin = Common::AlignDown(address, TRACKER_PAGE_SIZE);
++			const auto page_end   = Common::AlignUp(address + size, TRACKER_PAGE_SIZE);
++			ForEachImageInRegion(page_begin, page_end - page_begin, [&](ImageId, Image& image) {
++				if (ReadbackArmedIn(image, address, size)) {
++					armed = true;
++					modified |= image.IsGpuModified();
++				}
++			});
++		}
++		if (!armed) {
++			return InvalidateLocked(address, size);
++		}
++	}
++	static std::atomic<uint64_t> busy {0};
++	static std::atomic<uint64_t> unread {0};
++	static std::atomic<uint64_t> stuck {0};
++	auto&      counter = modified ? stuck : armed ? unread : busy;
++	const auto count   = counter.fetch_add(1, std::memory_order_relaxed) + 1;
++	if (std::has_single_bit(count)) {
++		std::fprintf(stderr,
++		             "[kyty-completion] left a write at 0x%" PRIx64 " to the GPU thread, because %s; %" PRIu64 " so far\n",
++		             address,
++		             modified ? "it is in an image the GPU has written and nobody has read back (waiting here is a freeze)"
++		             : armed  ? "it is in an image that is still to be read back"
++		                      : "the texture cache was busy",
++		             count);
++	}
++	auto&      gpu        = m_scheduler.Context().GetGpu();
++	const auto invalidate = [this, address, size] { (void)InvalidateMemory(address, size); };
++	if (!gpu.PostReadbackCommand(invalidate)) {
++		gpu.SendCommand(invalidate);
++	}
++	return true;
++}
++
++bool TextureCache::InvalidateLocked(uint64_t address, uint64_t size) {
++	const auto page_begin = Common::AlignDown(address, TRACKER_PAGE_SIZE);
++	const auto page_end   = Common::AlignUp(address + size, TRACKER_PAGE_SIZE);
+ 	Common::SmallVector<ImageId, 8> image_ids;
+ 	ForEachImageInRegion(page_begin, page_end - page_begin,
+ 	                     [&](ImageId id, Image&) { image_ids.push_back(id); });
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.h b/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.h
+index aa732be199fc68bc8b27b0ad82639e46b4afc11f..a110cd2e2bf15874a823ca40f5ce613a85504373 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.h
++++ b/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.h
+@@ -487,6 +487,9 @@ private:
+ 	void               ArmLazyReadback(Image& image);
+ 	void               DisarmLazyReadback(Image& image);
+ 	void               FlushLazyImages(std::span<const std::pair<ImageId, uint64_t>> images);
++	[[nodiscard]] static bool ReadbackArmedIn(const Image& image, uint64_t address, uint64_t size) noexcept;
++	[[nodiscard]] bool        InvalidateLocked(uint64_t address, uint64_t size);
++	[[nodiscard]] bool        InvalidateFromCompletion(uint64_t address, uint64_t size);
+ 	[[nodiscard]] static uint64_t ReadbackConsumerKey(const ImageInfo& info) noexcept;
+ 	void                      NoteDiscardedTarget(ImageId id, const Image& image);
+ 	[[nodiscard]] static bool IsTargetImage(const Image& image) noexcept;

@@ -1,0 +1,98 @@
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp b/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp
+index cbb5024c3512af53eb6c32eaf20dff6239df75c3..218ff9f140508e3e39daf8f4690409d53d0fce96 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp
++++ b/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp
+@@ -1690,9 +1690,9 @@ bool Publish(TextureCache& cache, Image& image) {
+ 	if (!cache.CanDownload(image)) {
+ 		return false;
+ 	}
+-	auto [buffer, offset] =
+-	    cache.m_buffer_cache.ObtainBuffer(image.info.data.address, image.info.data.size, true);
+-	cache.DownloadImage(image, *buffer, offset, image.info.data.size, image.info.resources.levels);
++	auto* const buffer =
++	    cache.m_buffer_cache.ObtainBuffer(image.info.data.address, image.info.data.size, true).first;
++	cache.DownloadImageIntoBuffer(image, *buffer, image.info.data.size, image.info.resources.levels);
+ 	cache.ForgetWrittenBack(image.info.data.address, image.info.data.size, false);
+ 	image.ClearGpuModified();
+ 	image.MarkBufferModified(BufferModSource::Publish);
+@@ -4523,6 +4523,48 @@ void TextureCache::DownloadImage(Image& image, Buffer& destination, uint64_t des
+ 	}
+ }
+ 
++// KYTY_BUFFER_KEEPS_NEWER_WRITES=0: an image goes into its buffer whole, whatever was written there since, to compare.
++static bool BufferKeepsNewerWrites() {
++	static const bool on = [] {
++		const char* value = std::getenv("KYTY_BUFFER_KEEPS_NEWER_WRITES");
++		return value == nullptr || value[0] != '0';
++	}();
++	return on;
++}
++
++// The image's own bytes are older where Image::overwritten says so. Saros keeps the work queue of its geometry culling in
++// memory that a rendered image covers too: with the image's bytes in that queue, a later pass never ends.
++void TextureCache::DownloadImageIntoBuffer(Image& image, Buffer& buffer, uint64_t size, uint32_t levels) {
++	const auto address = image.info.data.address;
++	Common::SmallVector<vk::BufferCopy, 4> newer; // from the buffer to the scratch buffer
++	uint64_t                               total = 0;
++	if (image.overwritten && BufferKeepsNewerWrites()) {
++		image.overwritten->ForEachInRange(address, size, [&](uint64_t begin, uint64_t end) {
++			newer.push_back(vk::BufferCopy {buffer.Offset(begin), total, end - begin});
++			total += end - begin;
++		});
++	}
++	auto& scratch = m_buffer_cache.GetUtilityBuffer(MemoryUsage::DeviceLocal);
++	if (total == 0 || total > scratch.Size()) {
++		DownloadImage(image, buffer, buffer.Offset(address), size, levels);
++		return;
++	}
++	char detail[96];
++	std::snprintf(detail, sizeof(detail), "%" PRIu64 " of %" PRIu64 " bytes left alone", total, size);
++	Common::HackNotice::Report("image copied into its buffer left out what was written later",
++	                           "TextureCache::DownloadImageIntoBuffer", 0, address, detail);
++	if (total == size) {
++		return;
++	}
++	for (const auto& part: newer) {
++		scratch.CopyFrom(m_scheduler.Current(), buffer, part.srcOffset, part.dstOffset, part.size);
++	}
++	DownloadImage(image, buffer, buffer.Offset(address), size, levels);
++	for (const auto& part: newer) {
++		buffer.CopyFrom(m_scheduler.Current(), scratch, part.dstOffset, part.srcOffset, part.size);
++	}
++}
++
+ bool BufferCache::SynchronizeBufferFromImage(Buffer& buffer, uint64_t vaddr, uint64_t size) {
+ 	const auto selected = m_texture_cache.FindImageFromRange(vaddr, size);
+ 	if (!selected) {
+@@ -4537,8 +4579,7 @@ bool BufferCache::SynchronizeBufferFromImage(Buffer& buffer, uint64_t vaddr, uin
+ 	if (!buffer.IsInBounds(image.info.data.address, 1)) {
+ 		return false;
+ 	}
+-	const auto buf_offset = buffer.Offset(image.info.data.address);
+-	const auto available  = buffer.Size() - buf_offset;
++	const auto available  = buffer.Size() - buffer.Offset(image.info.data.address);
+ 	uint32_t   levels     = 0;
+ 	uint64_t   copy_size  = 0;
+ 	if (buffer.IsInBounds(image.info.data.address, image.info.data.size)) {
+@@ -4565,7 +4606,7 @@ bool BufferCache::SynchronizeBufferFromImage(Buffer& buffer, uint64_t vaddr, uin
+ 	}
+ 	ForgetColorMetadataChecks(image.info.data.address, copy_size);
+ 	InvalidateCopyFeedback(image.info.data.address, copy_size);
+-	m_texture_cache.DownloadImage(image, buffer, buf_offset, copy_size, levels);
++	m_texture_cache.DownloadImageIntoBuffer(image, buffer, copy_size, levels);
+ 	return true;
+ }
+ 
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.h b/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.h
+index 96a001d72ead6e0fe7697e3120163ed629de14b6..ed081ab0d1e01011a8f3aff3bf40fb5c5b874c90 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.h
++++ b/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.h
+@@ -474,6 +474,8 @@ private:
+ 	void UploadImage(Image& image, Buffer& source, uint64_t source_offset);
+ 	void DownloadImage(Image& image, Buffer& destination, uint64_t destination_offset,
+ 	                   uint64_t destination_size, uint32_t levels);
++	// Into the buffer over the image's memory, but not over what was written there after the image.
++	void DownloadImageIntoBuffer(Image& image, Buffer& buffer, uint64_t size, uint32_t levels);
+ 	void DownloadDepth(Image& image, Buffer& destination, uint64_t destination_offset);
+ 	void CommitGpuWrite(Image& image);
+ 	bool TryClearZeroVolumeSlice(CommandBuffer& command, Image& image, vk::Format format,

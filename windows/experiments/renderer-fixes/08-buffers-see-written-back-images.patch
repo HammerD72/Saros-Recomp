@@ -1,0 +1,110 @@
+diff --git a/source/core/kyty/graphics/host_gpu/memoryTracker.h b/source/core/kyty/graphics/host_gpu/memoryTracker.h
+index 25e14124170e75fe30489ecca091d3abb997f749..cd7f6218e3655e7332ba0825fdfd40cfdcb65f35 100644
+--- a/source/core/kyty/graphics/host_gpu/memoryTracker.h
++++ b/source/core/kyty/graphics/host_gpu/memoryTracker.h
+@@ -103,6 +103,13 @@ public:
+ 			}
+ 		});
+ 	}
++	// Page by page, where InvalidateRegion leaves a whole region out for one page the GPU has written.
++	void MarkRegionAsCpuModifiedUnlessGpuDirty(uint64_t vaddr, uint64_t size) noexcept {
++		Iterate<false>(vaddr, size, [](RegionManager* manager, uint64_t offset, uint64_t bytes) {
++			std::scoped_lock lock(manager->lock);
++			manager->MarkCpuDirtyUnlessGpuDirty(offset, bytes);
++		});
++	}
+ #if KYTY_BUILD == KYTY_BUILD_DEBUG
+ 	void ValidateGpuDirtyPages(const RangeSet& dirty, uint64_t vaddr, uint64_t size,
+ 	                           const char* operation) const noexcept;
+diff --git a/source/core/kyty/graphics/host_gpu/regionManager.h b/source/core/kyty/graphics/host_gpu/regionManager.h
+index 08d2cc2e800640c19bd23a02cf7e731252de8994..24d30330b9425ff69b9894978cbefebb6b911c17 100644
+--- a/source/core/kyty/graphics/host_gpu/regionManager.h
++++ b/source/core/kyty/graphics/host_gpu/regionManager.h
+@@ -512,6 +512,14 @@ public:
+ 		}
+ 	}
+ 
++	void MarkCpuDirtyUnlessGpuDirty(uint64_t offset, uint64_t size) {
++		const auto [start, end] = GetPageRange(offset, size);
++		const auto pages        = m_gpu_dirty.ComplementRange(start, end);
++		for (const auto [first, last]: pages) {
++			ChangeState<DirtySource::Cpu, true>(first * TRACKER_PAGE_SIZE, (last - first) * TRACKER_PAGE_SIZE);
++		}
++	}
++
+ 	template <DirtySource source, bool clear, typename Func>
+ 	void ForEachModifiedRange(uint64_t offset, uint64_t size, Func&& func) {
+ 		const auto [start, end] = GetPageRange(offset, size);
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.cpp b/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.cpp
+index 845a97bda1e8915a1a105e3a23b1d98a0f906418..af9d570d7eefbe768df496a592a1d52855cb64df 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.cpp
++++ b/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.cpp
+@@ -954,7 +954,7 @@ void BufferCache::DiscardGpuWrites(uint64_t vaddr, uint64_t size) {
+ 
+ void BufferCache::InvalidateUnlessGpuModified(uint64_t vaddr, uint64_t size) noexcept {
+ 	if (GuestRange {vaddr, size}.Valid()) {
+-		m_memory_tracker.InvalidateRegion(vaddr, size, [] {});
++		m_memory_tracker.MarkRegionAsCpuModifiedUnlessGpuDirty(vaddr, size);
+ 	}
+ }
+ 
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp b/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp
+index c74c5973c1aba85980dff8fdd1c168350d942ed8..77645fbb382cd53ff0438cec863bccb2c58a24b3 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp
++++ b/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp
+@@ -4638,16 +4638,31 @@ void PooledBytes::Return() noexcept {
+ 	}
+ }
+ 
++// KYTY_WRITE_BACK_MARKS_PAGES=0: buffers keep their old copy of the memory an image was written back to, to compare.
++bool WriteBackMarksPages() {
++	static const bool on = [] {
++		const char* value = std::getenv("KYTY_WRITE_BACK_MARKS_PAGES");
++		return value == nullptr || value[0] != '0';
++	}();
++	return on;
++}
++
++void AddWrittenPages(RangeSet& written, uint64_t address, uint64_t size) {
++	const auto first = Common::AlignDown(address, TRACKER_PAGE_SIZE);
++	written.Add(first, Common::AlignUp(address + size, TRACKER_PAGE_SIZE) - first);
++}
++
+ void WriteBackChanged(uint64_t address, const uint8_t* result, const uint8_t* snapshot,
+-                      uint64_t size) {
++                      uint64_t size, RangeSet& written) {
+ 	const auto current = PooledBytes::Acquire(size);
+ 	if (!LibKernel::Memory::TryReadBacking(address, current.Data(), size)) {
+ 		return;
+ 	}
+ 	const auto counts = CompareWriteBack(
+ 	    address, result, snapshot, current.Data(), size,
+-	    [](uint64_t at, const uint8_t* data, uint64_t bytes) {
++	    [&written](uint64_t at, const uint8_t* data, uint64_t bytes) {
+ 		    LibKernel::Memory::WriteBacking(at, data, bytes);
++		    AddWrittenPages(written, at, bytes);
+ 	    });
+ 	if (counts.kept != 0) {
+ 		char detail[128];
+@@ -4719,12 +4734,20 @@ bool TextureCache::DownloadImageMemory(ImageId id) {
+ 	] {
+ 		    download.buffer->Invalidate(download.offset, write_back.range.size);
+ #if defined(ANYPS5_KYTY)
++		    RangeSet written;
+ 		    if (snapshot) {
+ 			    WriteBackChanged(write_back.range.address, download.mapped, snapshot.Data(),
+-			                     write_back.range.size);
++			                     write_back.range.size, written);
+ 		    } else {
+ 			    LibKernel::Memory::WriteBacking(write_back.range.address, download.mapped,
+ 			                                    write_back.range.size);
++			    AddWrittenPages(written, write_back.range.address, write_back.range.size);
++		    }
++		    // The memory has new contents. A buffer that holds a copy of it has to load it again.
++		    if (WriteBackMarksPages()) {
++			    written.ForEach([&](uint64_t begin, uint64_t end) {
++				    m_buffer_cache.InvalidateUnlessGpuModified(begin, end - begin);
++			    });
+ 		    }
+ #else
+ 		    LibKernel::Memory::WriteBacking(write_back.range.address, download.mapped,

@@ -1,0 +1,205 @@
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.cpp b/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.cpp
+index 5e5e54c14cbb61af9944a8831a54790cd9a44a36..845a97bda1e8915a1a105e3a23b1d98a0f906418 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.cpp
++++ b/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.cpp
+@@ -5274,9 +5274,9 @@ std::optional<vk::DescriptorBufferInfo> BufferCache::TryStageCompactVolume(const
+ }
+ 
+ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferForImage(uint64_t vaddr, uint64_t size,
+-                                                              const ImageInfo* detile_layout) {
++                                                              const ImageInfo* detile_layout, bool guest_bytes) {
+ 	const auto* owner = m_page_table.Find(vaddr >> PageTable::kPageBits);
+-	if (owner != nullptr && *owner) {
++	if (!guest_bytes && owner != nullptr && *owner) {
+ 		auto& buffer = m_slot_buffers[*owner];
+ 		if (buffer.IsInBounds(vaddr, size)) {
+ 			TouchBuffer(buffer);
+@@ -5284,7 +5284,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferForImage(uint64_t vaddr, u
+ 			return {&buffer, buffer.Offset(vaddr)};
+ 		}
+ 	}
+-	if (IsRegionGpuModified(vaddr, size)) {
++	if (!guest_bytes && IsRegionGpuModified(vaddr, size)) {
+ 		return ObtainBuffer(vaddr, size, false, false);
+ 	}
+ 	auto*      host_copies = m_scheduler.HostCopies();
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.h b/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.h
+index dadef97bca464bad58acc3dd32c38eb4b85d363d..0cfa65b2d7d3a286c5ec640c732931b68dab5259 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.h
++++ b/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.h
+@@ -181,8 +181,10 @@ public:
+ 	[[nodiscard]] const Buffer* GetGdsBuffer() const noexcept { return &m_gds_buffer; }
+ 	[[nodiscard]] Buffer* GetBdaPageTableBuffer() noexcept { return &m_bda_pagetable_buffer; }
+ 	[[nodiscard]] Buffer* GetFaultBuffer() noexcept { return m_fault_manager.GetFaultBuffer(); }
++	// guest_bytes: an upload source holding the guest bytes of the range, whatever buffers hold of it.
+ 	[[nodiscard]] std::pair<Buffer*, uint64_t> ObtainBufferForImage(uint64_t vaddr, uint64_t size,
+-	                                                               const ImageInfo* detile_layout = nullptr);
++	                                                               const ImageInfo* detile_layout = nullptr,
++	                                                                bool guest_bytes = false);
+ 	[[nodiscard]] std::optional<vk::DescriptorBufferInfo> TryStageCompactVolume(const Image& image);
+ 	void StreamGuestData(uint8_t* destination, uint64_t vaddr, uint64_t size);
+ 	[[nodiscard]] std::optional<uint64_t> StreamGuestRange(uint64_t vaddr, uint64_t size);
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp b/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp
+index 4a31bae767f3b751ac7dbe4c7e243819c999bf24..c74c5973c1aba85980dff8fdd1c168350d942ed8 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp
++++ b/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp
+@@ -1680,6 +1680,7 @@ bool Publish(TextureCache& cache, Image& image) {
+ 	auto [buffer, offset] =
+ 	    cache.m_buffer_cache.ObtainBuffer(image.info.data.address, image.info.data.size, true);
+ 	cache.DownloadImage(image, *buffer, offset, image.info.data.size, image.info.resources.levels);
++	cache.ForgetWrittenBack(image.info.data.address, image.info.data.size, false);
+ 	image.ClearGpuModified();
+ 	image.MarkBufferModified(BufferModSource::Publish);
+ 	return true;
+@@ -2189,6 +2190,12 @@ void TextureCache::InitializeImage(ImageId id, RefreshSite site, const MetadataC
+ 			             unsigned(PartialDirtyCandidate(image)), info.tiled_slice_stride);
+ 		}
+ #endif
++		const auto written_back = TakeWrittenBack(image.info.data);
++		if (written_back) {
++			// m_lock is held here. No completion waits for it (InvalidateFromCompletion), so this wait ends.
++			m_scheduler.Wait(*written_back);
++			m_scheduler.WaitPriorityOperations(*written_back);
++		}
+ 		if (!pending || (!TryInitializeZeroVolume(image, *pending) && !TryUploadPreservedLayers(image, *pending))) {
+ 			const auto* detile_layout =
+ 			    site == RefreshSite::ClearImage && pending && !image.depth_id && image.IsDefinitelyCpuDirty() &&
+@@ -2199,7 +2206,8 @@ void TextureCache::InitializeImage(ImageId id, RefreshSite site, const MetadataC
+ 				Common::DebugCounters::Add(Common::DebugCounters::Counter::TextureUploadBytes, packed->range);
+ 			} else {
+ 				const auto [source, source_offset] =
+-				    m_buffer_cache.ObtainBufferForImage(image.info.data.address, image.info.data.size, detile_layout);
++				    m_buffer_cache.ObtainBufferForImage(image.info.data.address, image.info.data.size, detile_layout,
++				                                        written_back.has_value());
+ 				if (source == nullptr) {
+ 					EXIT("TextureCache: failed to obtain image upload source\n");
+ 				}
+@@ -4694,6 +4702,7 @@ bool TextureCache::DownloadImageMemory(ImageId id) {
+ 	                                               vk::PipelineStageFlagBits::eHost, {}, 0, nullptr,
+ 	                                               1, &barrier, 0, nullptr);
+ 	const WriteBack write_back {range, m_scheduler.CurrentTick()};
++	NoteWrittenBack(write_back);
+ 	{
+ 		std::scoped_lock write_back_lock {m_write_back_mutex};
+ 		m_write_backs.push_back(write_back);
+@@ -4740,6 +4749,62 @@ bool TextureCache::DownloadImageMemory(ImageId id) {
+ 	return true;
+ }
+ 
++// KYTY_IMAGE_WRITTEN_BACK=0 leaves the records out: images start from a buffer that holds the range, as before. So does
++// KYTY_DEFER_INVALIDATION=0: InitializeImage waits for the write-back with m_lock held, and a completion that waits for
++// m_lock would then stop both threads for good.
++void TextureCache::NoteWrittenBack(const WriteBack& write_back) {
++	static const bool enabled = [] {
++		const char* value = std::getenv("KYTY_IMAGE_WRITTEN_BACK");
++		return DefersInvalidation() && (value == nullptr || value[0] != '0');
++	}();
++	if (!enabled) {
++		return;
++	}
++	ForgetWrittenBack(write_back.range.address, write_back.range.size, false);
++	// Every buffer write tests every record: the oldest go first.
++	if (m_written_back.size() == MaxWrittenBack) {
++		m_written_back.erase(m_written_back.begin());
++	}
++	m_written_back.push_back(write_back);
++	m_has_written_back.store(true, std::memory_order_release);
++}
++
++// covered_ok: the range may be wider than what was written (the extent of a buffer descriptor), so one that covers a
++// record whole says nothing about the bytes it changed.
++void TextureCache::ForgetWrittenBack(uint64_t address, uint64_t size, bool covered_ok) {
++	if (m_written_back.empty()) {
++		return;
++	}
++	std::erase_if(m_written_back, [&](const WriteBack& record) {
++		const auto& range  = record.range;
++		const bool  hits   = range.address < address + size && address < range.End();
++		const bool  covers = address <= range.address && address + size >= range.End();
++		return hits && !(covered_ok && covers);
++	});
++	m_has_written_back.store(!m_written_back.empty(), std::memory_order_release);
++}
++
++std::optional<uint64_t> TextureCache::TakeWrittenBack(const GuestRange& range) {
++	const auto record = std::ranges::find_if(m_written_back, [&](const WriteBack& entry) {
++		return entry.range.address <= range.address && range.End() <= entry.range.End();
++	});
++	if (record == m_written_back.end()) {
++		return std::nullopt;
++	}
++	const auto tick = record->tick;
++	m_written_back.erase(record);
++	m_has_written_back.store(!m_written_back.empty(), std::memory_order_release);
++	return tick;
++}
++
++void TextureCache::NoteRawTableWrite(uint64_t address, uint64_t size) {
++	if (!m_has_written_back.load(std::memory_order_acquire)) {
++		return;
++	}
++	std::scoped_lock lock {m_lock};
++	ForgetWrittenBack(address, size, true);
++}
++
+ uint64_t TextureCache::WriteBackTick(uint64_t address, uint64_t size) {
+ 	if (!m_readback_storage_images) {
+ 		return 0;
+@@ -4759,6 +4824,8 @@ uint64_t TextureCache::WriteBackTick(uint64_t address, uint64_t size) {
+ 
+ void TextureCache::InvalidateMemoryFromGPU(uint64_t address, uint64_t size, BufferModSource source) {
+ 	std::scoped_lock lock {m_lock};
++	ForgetWrittenBack(address, size,
++	                  source != BufferModSource::FillBuffer && source != BufferModSource::CopyBuffer);
+ 	const bool detail = SarosGpuDetailFrame(m_scheduler.Context(), true);
+ 	ForEachImageInRegion(address, size, [&](ImageId, Image& image) {
+ 		if (image.info.data.address != address) {
+@@ -5067,6 +5134,7 @@ bool TextureCache::IsRegionRegistered(uint64_t address, uint64_t size) {
+ 
+ void TextureCache::UnmapMemory(uint64_t address, uint64_t size) {
+ 	std::scoped_lock lock {m_lock};
++	ForgetWrittenBack(address, size, false);
+ 	DiscardParkedImages(address, size);
+ 	m_surface_metas.erase(m_surface_metas.lower_bound(address),
+ 	                      m_surface_metas.lower_bound(address + size));
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.h b/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.h
+index 0d2fff9f27bc7892994e2f89059009e23cd2da43..c11bedbc796e3d90953445c0e20a630c1eea8588 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.h
++++ b/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.h
+@@ -121,6 +121,9 @@ public:
+ 	void               FlushLazyReadback(uint64_t address, uint64_t size);
+ 	void               InvalidateMemoryFromGPU(uint64_t address, uint64_t size,
+ 	                                           BufferModSource source = BufferModSource::StorageBuffer);
++	// A shader writes this range through a raw buffer of its table. Images are not told, as before, but none may start
++	// from stored bytes that are older.
++	void               NoteRawTableWrite(uint64_t address, uint64_t size);
+ 	[[nodiscard]] bool CopyToImage(uint64_t address, uint64_t source, uint64_t size);
+ 	[[nodiscard]] bool IsRegionRegistered(uint64_t address, uint64_t size);
+ 	[[nodiscard]] bool HasGpuWrittenImages(uint64_t address, uint64_t size);
+@@ -517,6 +520,14 @@ private:
+ 	std::mutex                                        m_write_back_mutex;
+ 	std::vector<WriteBack>                            m_write_backs;
+ 	std::atomic<uint32_t>                             m_write_back_count {0};
++	// Guest memory an image write-back stored, with no buffer write recorded over it since (under m_lock). An image
++	// created there starts from those bytes: a buffer over them keeps what it had before the image was rendered.
++	static constexpr size_t                           MaxWrittenBack = 256;
++	std::vector<WriteBack>                            m_written_back;
++	std::atomic<bool>                                 m_has_written_back {false};
++	void                                              NoteWrittenBack(const WriteBack& write_back);
++	void                    ForgetWrittenBack(uint64_t address, uint64_t size, bool covered_ok);
++	std::optional<uint64_t> TakeWrittenBack(const GuestRange& range);
+ 	std::unordered_set<uint64_t>                      m_readback_consumers;
+ 	std::atomic<uint32_t>                             m_lazy_images {0};
+ 	struct FloatingImage {
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/tableXpr.inc b/source/core/kyty/graphics/host_gpu/renderer/tableXpr.inc
+index c0997b81010d98814d5002a30f69c1eb0bd3513c..7e0260d72e123cc783becd06ddfb42d5f0798e4d 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/tableXpr.inc
++++ b/source/core/kyty/graphics/host_gpu/renderer/tableXpr.inc
+@@ -1603,6 +1603,7 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
+ 					if (owner == nullptr || !owner->IsInBounds(address, size))
+ 						return Spec::Refuse("blocks: written owner"), false;
+ 					if (formatted) textures.InvalidateMemoryFromGPU(address, size, BufferModSource::TableXpr);
++					else textures.NoteRawTableWrite(address, size);
+ 					device = owner->BufferDeviceAddress() + offset;
+ 					if (hazard != nullptr) {
+ 						hazard->PushAligned(true, address, size);

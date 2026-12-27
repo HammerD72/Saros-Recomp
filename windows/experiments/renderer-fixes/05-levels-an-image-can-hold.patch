@@ -1,0 +1,260 @@
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp b/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp
+index e93359be59ae9b2c495c72bd74ed74b87e28018a..6d0515344cf816e37cf2f530e725fbace35b52ef 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp
++++ b/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp
+@@ -446,7 +446,7 @@ bool TextureCache::ColorClearSettled(const ImageDesc& desc) {
+ 		std::array<TileSizeOffset, 16> mips {};
+ 		TileSizeAlign                  total {};
+ 		(void)TileGetDccSize(desc.info.extent.width, desc.info.extent.height, layers, desc.info.bytes_per_block,
+-		                     desc.info.resources.levels, desc.info.tile_mode, total, 0, mips.data());
++		                     desc.info.GuestLevels(), desc.info.tile_mode, total, 0, mips.data());
+ 		mip = mips[view.base_level];
+ 	}
+ 	if (mip.size == 0) {
+@@ -1265,8 +1265,8 @@ void TextureCache::FlushLazyImages(std::span<const std::pair<ImageId, uint64_t>>
+ void TextureCache::ValidateImageViewDesc(const ImageDesc& desc) const {
+ 	if (desc.view_info.format == vk::Format::eUndefined || desc.view_info.level_count == 0 ||
+ 	    desc.view_info.layer_count == 0 ||
+-	    desc.view_info.base_level >= desc.info.resources.levels ||
+-	    desc.view_info.level_count > desc.info.resources.levels - desc.view_info.base_level ||
++	    desc.view_info.base_level >= desc.info.GuestLevels() ||
++	    desc.view_info.level_count > desc.info.GuestLevels() - desc.view_info.base_level ||
+ 	    (!desc.info.IsVolume() &&
+ 	     (desc.view_info.base_layer >= desc.info.resources.layers ||
+ 	      desc.view_info.layer_count > desc.info.resources.layers - desc.view_info.base_layer))) {
+@@ -1656,7 +1656,7 @@ bool Matches(const ImageInfo& requested, const ImageInfo& cached) {
+ 	       requested.tile_mode == cached.tile_mode &&
+ 	       requested.bytes_per_block == cached.bytes_per_block &&
+ 	       requested.samples == 1 && cached.samples == 1 &&
+-	       (requested.data != cached.data || requested.resources != cached.resources ||
++	       (requested.data != cached.data || !requested.SameGuestResources(cached) ||
+ 	        requested.BlockExtent() != cached.BlockExtent()) &&
+ 	       !TextureCache::SameBacking(cached, requested, false);
+ }
+@@ -1706,7 +1706,7 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
+ 	                      requested.type == cached.info.type &&
+ 	                      requested.data.address == cached.info.data.address &&
+ 	                      requested.BlockExtent() == cached.info.BlockExtent() &&
+-	                      requested.resources.levels == cached.info.resources.levels &&
++	                      requested.GuestLevels() == cached.info.GuestLevels() &&
+ 	                      requested.resources.layers < cached.info.resources.layers;
+ 	if (!raw_view && BcAlias::Matches(requested, cached.info) && !cached.IsMaybeCpuDirty()) {
+ 		BcAlias::Resolve(*this, cached_id, merged_id);
+@@ -1739,7 +1739,7 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
+ 			return {depth_id};
+ 		}
+ 		if (requested.tile_mode != cached.info.tile_mode ||
+-		    (requested.resources == cached.info.resources &&
++		    (requested.SameGuestResources(cached.info) &&
+ 		     !std::equal(requested.mip_layout.begin(), requested.mip_layout.end(),
+ 		                 cached.info.mip_layout.begin(),
+ 		                 [](const ImageMipInfo& left, const ImageMipInfo& right) {
+@@ -1766,7 +1766,7 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
+ 			return {ExpandImage(requested, cached_id)};
+ 		}
+ 		if (requested.data.size == cached.info.data.size &&
+-		    requested.resources == cached.info.resources &&
++		    requested.SameGuestResources(cached.info) &&
+ 		    ImageViewOps::FormatsCompatible(cached.info.pixel_format, requested.pixel_format) &&
+ 		    (requested.type != cached.info.type
+ 		         ? requested.extent == cached.info.extent
+@@ -2685,7 +2685,7 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
+ 		std::array<TileSizeOffset, 16> mips {};
+ 		TileSizeAlign                  total {};
+ 		(void)TileGetDccSize(desc.info.extent.width, desc.info.extent.height, layers,
+-		                     desc.info.bytes_per_block, desc.info.resources.levels,
++		                     desc.info.bytes_per_block, desc.info.GuestLevels(),
+ 		                     desc.info.tile_mode, total, 0, mips.data());
+ 		mip = mips[view.base_level];
+ 	}
+@@ -3396,12 +3396,26 @@ void TextureCache::ReleaseStencilCopies(ImageId association) {
+ 	m_stencil_copies.erase(found);
+ }
+ 
++// Views name levels of the guest chain, and `levels` is how many an image holds from its first level
++// on. The levels past them address the last one that it holds.
++static void LimitViewLevels(ImageViewInfo& view, uint32_t levels) {
++	view.base_level  = std::min(view.base_level, levels - 1u);
++	view.level_count = std::min(view.level_count, levels - view.base_level);
++	view.min_lod     = std::min(view.min_lod, (view.level_count - 1u) * 256u);
++}
++
+ ImageId TextureCache::FindBlockCopyLocked(ImageId source_id, ImageDesc& desc) {
+ 	const auto& source = m_slot_images[source_id];
+-	const auto& view   = desc.view_info;
++	auto&       view   = desc.view_info;
+ 	EXIT_IF(view.level_count == 0 || view.layer_count == 0 ||
+ 	        view.base_level + view.level_count > source.backing.mip_levels ||
+ 	        view.base_layer + view.layer_count > source.backing.layers);
++	// The texels of the copy are the blocks of the source, so its chain ends earlier.
++	const uint32_t mip_w = std::max(source.backing.extent.width >> view.base_level, 1u);
++	const uint32_t mip_h = std::max(source.backing.extent.height >> view.base_level, 1u);
++	const uint32_t bw    = (mip_w + 3u) / 4u;
++	const uint32_t bh    = (mip_h + 3u) / 4u;
++	LimitViewLevels(view, view.base_level + static_cast<uint32_t>(std::bit_width(std::max(bw, bh))));
+ 	const ImageSubresourceRange range {view.base_level, view.level_count, view.base_layer,
+ 	                                   view.layer_count};
+ 	auto& copies = m_block_copies[source_id];
+@@ -3414,11 +3428,6 @@ ImageId TextureCache::FindBlockCopyLocked(ImageId source_id, ImageDesc& desc) {
+ 		}
+ 	}
+ 	if (!copy_id) {
+-		const uint32_t mip_w = std::max(source.backing.extent.width >> range.base_level, 1u);
+-		const uint32_t mip_h = std::max(source.backing.extent.height >> range.base_level, 1u);
+-		const uint32_t bw    = (mip_w + 3u) / 4u;
+-		const uint32_t bh    = (mip_h + 3u) / 4u;
+-		EXIT_IF(range.level_count > static_cast<uint32_t>(std::bit_width(std::max(bw, bh))));
+ 		ImageInfo info {};
+ 		info.pixel_format = view.format;
+ 		info.guest_format = (!desc.info.IsBlock() &&
+@@ -3624,6 +3633,9 @@ ImageId TextureCache::FindImageImpl(ImageDesc& desc, bool exact_format, bool spe
+ 	ValidateImageViewDesc(desc);
+ 	EXIT_IF(desc.info.data.Empty());
+ 	const auto metadata_base_layer = desc.view_info.base_layer;
++	// The image found can still hold every level of such a chain: the block-compressed texture that
++	// the blocks belong to does.
++	const bool shortened = desc.info.GuestLevels() > desc.info.resources.levels;
+ 
+ 	ImageId result {};
+ 	{
+@@ -3641,6 +3653,9 @@ ImageId TextureCache::FindImageImpl(ImageDesc& desc, bool exact_format, bool spe
+ 			image.tick_accessed_last = m_gc_tick;
+ 			TouchImage(image);
+ 			result = exact.id;
++			if (shortened) {
++				LimitViewLevels(desc.view_info, image.backing.mip_levels);
++			}
+ 			if (NeedsBlockArrayViewProxy(image, desc)) {
+ 				result = FindBlockCopyLocked(result, desc);
+ 			}
+@@ -3793,6 +3808,9 @@ ImageId TextureCache::FindImageImpl(ImageDesc& desc, bool exact_format, bool spe
+ 		}
+ 		image.tick_accessed_last = m_gc_tick;
+ 		TouchImage(image);
++		if (shortened) {
++			LimitViewLevels(desc.view_info, image.backing.mip_levels);
++		}
+ 		if (NeedsBlockArrayViewProxy(image, desc)) {
+ 			result = FindBlockCopyLocked(result, desc);
+ 		}
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/colorRenderTarget.cpp b/source/core/kyty/graphics/host_gpu/renderer/colorRenderTarget.cpp
+index 203d08c46ac5425109a9efc76989bda586cd4c00..0ce699d09c7fb6aadae88df31aa022dff31860f0 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/colorRenderTarget.cpp
++++ b/source/core/kyty/graphics/host_gpu/renderer/colorRenderTarget.cpp
+@@ -229,6 +229,7 @@ void RenderExecutor::ResolveRenderColorTarget(CommandBuffer& buffer, RenderColor
+ 		EXIT("unsupported render-target mip count\n");
+ 	}
+ 	desc.info.UpdateSize();
++	desc.info.LimitLevels();
+ 	if (!desc.info.data.Valid()) {
+ 		EXIT("render-target backing range is invalid\n");
+ 	}
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/image/image.cpp b/source/core/kyty/graphics/host_gpu/renderer/image/image.cpp
+index c3372a79ab1b7fc73ec19577558b393f57ad483f..460272ba75a0e454544b40804d9d1e23b4f18d2a 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/image/image.cpp
++++ b/source/core/kyty/graphics/host_gpu/renderer/image/image.cpp
+@@ -725,6 +725,11 @@ void Validate(const ImageInfo& info) {
+ 	    info.bytes_per_block == 0 || (info.data.address != 0 && info.pitch == 0)) {
+ 		EXIT("invalid image geometry or format\n");
+ 	}
++	// An upload of the levels past them would write past the memory of the host image.
++	if (ImageInfo::LimitsLevels() && info.resources.levels > info.HostLevels()) {
++		EXIT("mip chain longer than a host image of its extent holds: %ux%ux%u levels=%u\n",
++		     info.extent.width, info.extent.height, info.extent.depth, info.resources.levels);
++	}
+ 
+ 	switch (info.type) {
+ 		case Prospero::ImageType::kColor3D:
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/image/imageInfo.h b/source/core/kyty/graphics/host_gpu/renderer/image/imageInfo.h
+index 97657f1726fb20544899904ef087e9d38d312fd1..673892f6152ad4eab9ae87ba48764a9a613e87f2 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/image/imageInfo.h
++++ b/source/core/kyty/graphics/host_gpu/renderer/image/imageInfo.h
+@@ -8,10 +8,12 @@
+ #include "graphics/host_gpu/regionDefinitions.h"
+ #include "graphics/host_gpu/vulkanCommon.h"
+ 
++#include <algorithm>
+ #include <array>
+ #include <bit>
+ #include <cmath>
+ #include <cstdint>
++#include <cstdlib>
+ #include <vector>
+ 
+ namespace Libs::Graphics {
+@@ -125,6 +127,43 @@ struct ImageInfo {
+ 	[[nodiscard]] constexpr bool IsVolume() const noexcept {
+ 		return type == Prospero::ImageType::kColor3D;
+ 	}
++	// The levels a host image of this extent holds: a Vulkan mip chain ends at its 1x1 level.
++	[[nodiscard]] constexpr uint32_t HostLevels() const noexcept {
++		return static_cast<uint32_t>(std::bit_width(
++		    std::max({extent.width, extent.height, IsVolume() ? extent.depth : 1u, 1u})));
++	}
++	// The levels of the guest chain. UpdateSize lays out all of them, so they are still known after
++	// LimitLevels.
++	[[nodiscard]] constexpr uint32_t GuestLevels() const noexcept {
++		uint32_t levels = resources.levels;
++		while (levels < mip_layout.size() && mip_layout[levels].size != 0) {
++			levels++;
++		}
++		return levels;
++	}
++	// A guest chain can be longer than a host image of its extent: a block-compressed texture whose
++	// T# names its 4x4 blocks keeps the level count of its texel chain, so 64x64 blocks of a
++	// 256x256 texture come with nine levels where a 64x64 image has seven. The image stores those
++	// that it holds, because an upload of the others would write past its memory. Call this after
++	// UpdateSize: the data range and the layout stay those of the guest chain.
++	void LimitLevels() noexcept {
++		if (LimitsLevels()) {
++			resources.levels = std::min(resources.levels, HostLevels());
++		}
++	}
++	// KYTY_LIMIT_IMAGE_LEVELS=0 creates every guest level again, to compare.
++	[[nodiscard]] static bool LimitsLevels() noexcept {
++		static const bool limits = [] {
++			const char* value = std::getenv("KYTY_LIMIT_IMAGE_LEVELS");
++			return value == nullptr || value[0] != '0';
++		}();
++		return limits;
++	}
++	// Whether both name the same levels and layers of the guest's memory, however many of them their
++	// host images hold.
++	[[nodiscard]] constexpr bool SameGuestResources(const ImageInfo& other) const noexcept {
++		return resources.layers == other.resources.layers && GuestLevels() == other.GuestLevels();
++	}
+ 	[[nodiscard]] constexpr uint32_t TransferLayers() const noexcept {
+ 		return IsVolume() ? extent.depth : resources.layers;
+ 	}
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/pipeline/descriptors.cpp b/source/core/kyty/graphics/host_gpu/renderer/pipeline/descriptors.cpp
+index e0c2f47f0e138da280a5f17aa5f9742ad8222681..26ce5c76eefe729dff8a38ec1ce780921824a539 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/pipeline/descriptors.cpp
++++ b/source/core/kyty/graphics/host_gpu/renderer/pipeline/descriptors.cpp
+@@ -707,6 +707,9 @@ static TextureDescDerivation DeriveTextureDesc(const ShaderRecompiler::IR::Image
+ 	} else {
+ 		desc.info.UpdateSize();
+ 	}
++	// The view keeps naming levels of the guest chain: FindImage knows which of them the image that it
++	// finds holds.
++	desc.info.LimitLevels();
+ 	const auto alignment = desc.info.DataAlignment();
+ 	if (desc.info.data.size == 0 || alignment == 0 ||
+ 	    (address & (static_cast<uint64_t>(alignment) - 1u)) != 0) {
+@@ -2696,12 +2699,14 @@ void RenderExecutor::RebindImages(PreparedBindings& prepared) {
+ 		binding.mip_views.clear();
+ 		const auto& resource = program.info.images[i];
+ 		if (resource.mip_mode == ShaderRecompiler::IR::ImageMipMode::Dynamic) {
+-			EXIT_IF(resource.mip_count == 0u ||
+-			        resource.mip_count != binding.desc.view_info.level_count);
++			// The view has fewer levels than the T# where the image cannot hold them all
++			// (ImageInfo::LimitLevels). The missing ones address its last level.
++			const auto levels = binding.desc.view_info.level_count;
++			EXIT_IF(resource.mip_count == 0u || levels == 0u || levels > resource.mip_count);
+ 			binding.mip_views.reserve(resource.mip_count);
+ 			for (uint32_t mip = 0; mip < resource.mip_count; mip++) {
+ 				auto desc = binding.desc;
+-				desc.view_info.base_level += mip;
++				desc.view_info.base_level += std::min(mip, levels - 1u);
+ 				desc.view_info.level_count = 1;
+ 				desc.view_info.min_lod = 0;
+ 				binding.mip_views.push_back(texture_cache.FindTexture(binding.image_id, desc));

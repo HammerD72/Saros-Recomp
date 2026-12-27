@@ -1,0 +1,415 @@
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp b/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp
+index 77645fbb382cd53ff0438cec863bccb2c58a24b3..72b59d7a9c42410f2fd358e1a20d6a1dda6e750d 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp
++++ b/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp
+@@ -3731,9 +3731,14 @@ ImageId TextureCache::FindImageImpl(ImageDesc& desc, bool exact_format, bool spe
+ 				    ResolveOverlap(merged_info, desc.type, candidate, result, speculative,
+ 				                   desc.candidate);
+ 				if (overlap.rejected) {
++					desc.refused_by = candidate;
+ 					if (overlap.bound_depth) {
++						desc.refusal = "it would replace the bound depth target";
+ 						return NullForBoundDepth(desc, m_slot_images[candidate]);
+ 					}
++					desc.refusal = desc.info.IsDepth() || m_slot_images[candidate].info.IsDepth()
++					                   ? "one use of its memory is depth and the other color"
++					                   : "it overlaps another image at its address";
+ 					if (depth_source != nullptr) {
+ 						*depth_source = overlap.depth_source;
+ 					}
+@@ -3747,10 +3752,10 @@ ImageId TextureCache::FindImageImpl(ImageDesc& desc, bool exact_format, bool spe
+ 			}
+ 			// The game leaves T#s of textures it has freed in its table. The image of such a one holds nothing that
+ 			// guest memory does not have, and must not keep out the texture that has the memory now.
+-			if (!result && desc.heap &&
+-			    std::any_of(candidates.begin(), candidates.end(), [&](ImageId id) {
+-				    const auto* image = m_slot_images.try_get(id);
+-				    return image != nullptr && image->registered &&
++			if (!result && desc.heap) {
++				const auto holder = std::find_if(candidates.begin(), candidates.end(), [&](ImageId id) {
++					const auto* image = m_slot_images.try_get(id);
++					return image != nullptr && image->registered &&
+ 					       image->heap_refs.load(std::memory_order_relaxed) != 0u &&
+ 					       image->info.data.address == desc.info.data.address &&
+ 					       image->info.type == desc.info.type &&
+@@ -3758,8 +3763,12 @@ ImageId TextureCache::FindImageImpl(ImageDesc& desc, bool exact_format, bool spe
+ 					       (image->IsGpuModified() || image->binding.is_target ||
+ 					        image->binding.shader_write || image->usage.render_target ||
+ 					        KeepsStaleTableTextures());
+-			    })) {
+-				return {};
++				});
++				if (holder != candidates.end()) {
++					desc.refused_by = *holder;
++					desc.refusal    = "another texture of the table has its address with another size";
++					return {};
++				}
+ 			}
+ 		} else if (block_alias) {
+ 			for (const auto candidate: candidates) {
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.h b/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.h
+index c11bedbc796e3d90953445c0e20a630c1eea8588..4b70fa17f2c7fa748fb5405c92854927b70c76bc 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.h
++++ b/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.h
+@@ -55,6 +55,9 @@ public:
+ 		BindingType   type = BindingType::Texture;
+ 		bool          heap = false;
+ 		bool candidate = false;
++		// Why a texture of an image table gets no image, for the log, and the image that is in its place.
++		const char* refusal = nullptr;
++		ImageId     refused_by;
+ 	};
+ 
+ 	TextureCache(GraphicContext& graphics, CommandScheduler& scheduler, PageManager& page_manager,
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/pipeline/descriptors.cpp b/source/core/kyty/graphics/host_gpu/renderer/pipeline/descriptors.cpp
+index 9e43d0fb08687c97d80a5e309488df1908c8aa82..9a6859d08d8a493cdd4e974fac5b6dc8393095c5 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/pipeline/descriptors.cpp
++++ b/source/core/kyty/graphics/host_gpu/renderer/pipeline/descriptors.cpp
+@@ -855,8 +855,16 @@ bool RenderExecutor::ReuseTextureLookup(TextureDescDerivation& derived, TextureB
+ 	return true;
+ }
+ 
++static TextureBinding EmptyTexture(const char* reason) {
++	TextureBinding binding;
++	binding.desc.refusal = reason;
++	binding.layout       = vk::ImageLayout::eGeneral;
++	return binding;
++}
++
+ static TextureBinding DeclineTableView(TextureCache::ImageDesc& desc, vk::Format image_format,
+                                        vk::Format view_format) {
++	desc.refusal = "the image in its place has another kind of format";
+ 	Common::HackNotice::Report(
+ 	    "bindless table texture bound as null image",
+ 	    "RenderExecutor::ResolveTexture (incompatible image view)", 0, 0,
+@@ -907,12 +915,12 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
+ 				     "(shader 0x%016" PRIx64 "): %s\n",
+ 				     Common::HackNotice::CurrentShaderSlot(), declined);
+ 			}
+-			return {.layout = vk::ImageLayout::eGeneral};
++			return EmptyTexture(declined);
+ 		}
+ 	}
+ 	if (resource.heap &&
+ 	    !m_context.IsMapped(derived.desc.info.data.address, derived.desc.info.data.size)) {
+-		return {.layout = vk::ImageLayout::eGeneral};
++		return EmptyTexture("its memory is not mapped");
+ 	}
+ 	const bool reusable = !table_candidate && examined == nullptr &&
+ 	                      resource.mip_mode != ShaderRecompiler::IR::ImageMipMode::Dynamic &&
+@@ -939,7 +947,7 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
+ 	     (desc.info.metadata.kind != ImageMetadataKind::None &&
+ 	      !Libs::LibKernel::Memory::IsBackingReadable(desc.info.metadata.range.address,
+ 	                                                  desc.info.metadata.range.size)))) {
+-		return {.layout = vk::ImageLayout::eGeneral};
++		return EmptyTexture("its memory cannot be read");
+ 	}
+ 	desc.candidate = candidate;
+ 	ImageId depth_source;
+@@ -952,7 +960,8 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
+ 	if (!id) {
+ 		if (table_candidate) {
+ 			Common::HackNotice::Report("bindless table texture bound as null image",
+-			                           "RenderExecutor::ResolveTexture (conversion declined)", 0, 0);
++			                           desc.refusal != nullptr ? desc.refusal : "RenderExecutor::ResolveTexture",
++			                           0, 0);
+ 			return {id, nullptr, std::move(desc)};
+ 		}
+ 		return {.desc = std::move(desc), .layout = vk::ImageLayout::eGeneral};
+@@ -969,6 +978,7 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
+ 		if (candidate &&
+ 		    !CheckSampledDepthBinding(resource, descriptor, *image, pixel_format).Supported()) {
+ 			if (table_candidate) {
++				desc.refused_by = id;
+ 				return DeclineTableView(desc, image->info.pixel_format, pixel_format);
+ 			}
+ 			static std::atomic_bool reported {false};
+@@ -994,6 +1004,7 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
+ 		if (table_candidate && !IsSupportedSampledColorView(image->info.pixel_format,
+ 		                                                    desc.view_info.format,
+ 		                                                    descriptor.DstSelXYZW())) {
++			desc.refused_by = id;
+ 			return DeclineTableView(desc, image->info.pixel_format, desc.view_info.format);
+ 		}
+ 		(void)SelectSampledColorView(image->info.pixel_format, desc.view_info.format,
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/pipeline/imageHeap.cpp b/source/core/kyty/graphics/host_gpu/renderer/pipeline/imageHeap.cpp
+index 7edcb9c099beebad2f2cf49d18978510c13f0be2..0f97e9e3c5efae9e6291c61e173e1aa3873a1195 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/pipeline/imageHeap.cpp
++++ b/source/core/kyty/graphics/host_gpu/renderer/pipeline/imageHeap.cpp
+@@ -14,6 +14,7 @@
+ 
+ #include <algorithm>
+ #include <bit>
++#include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+ #include <iterator>
+@@ -545,6 +546,9 @@ void ImageHeap::UpdateProbe(View& view, uint32_t offset) {
+ 	}
+ 	const auto kind = m_table_profiles[view.profile] ? IR::ImageTableHeapKind(profile, key.value)
+ 	                                                 : IR::ImageHeapKind(profile, key.value);
++	if (kind == 0u && m_table_profiles[view.profile]) {
++		LogRefusedFormat(view, offset);
++	}
+ 	Assign(view, offset, kind == 0u ? 0u : Intern(view, kind, key));
+ }
+ 
+@@ -584,6 +588,7 @@ uint32_t ImageHeap::Intern(View& view, uint32_t kind, const Key& key) {
+ 		auto& element = m_elements[found->second];
+ 		element.key   = key;
+ 		element.kind  = kind;
++		element.frame = m_frame;
+ 		m_pending.push_back(found->second);
+ 	}
+ 	const auto arm = static_cast<uint32_t>(std::ranges::find(view.kind_keys, kind) -
+@@ -656,8 +661,12 @@ void ImageHeap::Repoint() {
+ 					memory->dead[slot] = Hash(element.key.value);
+ 					Assign(*view, slot, 0u);
+ 				} else if (element.state == State::Stale) {
+-					const auto key = element.key;
+-					Assign(*view, slot, Intern(*view, element.kind, key));
++					const auto key   = element.key;
++					const auto frame = element.frame;
++					const auto entry = Intern(*view, element.kind, key);
++					auto&      again = m_elements[entry & ElementMask];
++					again.frame      = std::min(again.frame, frame);
++					Assign(*view, slot, entry);
+ 				}
+ 			}
+ 		}
+@@ -802,10 +811,12 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
+ 		std::erase_if(m_held, retry);
+ 	}
+ 	if (stale) Repoint();
++	LogMapped();
+ 	for (const auto index: m_pending) {
+ 		if (m_elements[index].refs == 0u) continue;
+ 		auto binding = resolve(m_elements[index]);
+ 		if (binding.image_id) {
++			LogFilled(m_elements[index].key);
+ 			auto& image   = textures.GetImage(binding.image_id);
+ 			auto& element = m_elements[index];
+ 			image.heap_refs.fetch_add(1u, std::memory_order_relaxed);
+@@ -815,8 +826,9 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
+ 			binding.image_view = textures.FindTexture(binding.image_id, binding.desc);
+ 			if (binding.desc.info.metadata.kind == ImageMetadataKind::Dcc) m_dcc.push_back(index);
+ 			m_away.emplace_back(image.serial, binding.image_id);
+-		} else if (!binding.desc.info.data.Empty()) {
+-			m_held.push_back(index);
++		} else {
++			LogEmpty(index, binding.desc);
++			if (!binding.desc.info.data.Empty()) m_held.push_back(index);
+ 		}
+ 		m_writes.push_back({index, {nullptr, binding.image_view,
+ 		                             binding.image_view ? binding.layout : vk::ImageLayout::eGeneral}});
+@@ -825,6 +837,112 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
+ 	WriteDescriptors();
+ }
+ 
++// A report of missing textures needs to say which ones are left empty and why. The first few for each
++// reason get a line with their T#, and with the image that is in their place where there is one. The frames
++// tell which of the two the game put into the table last. (A game leaves the T#s of textures it has freed in
++// its table, so some of these are no loss, and a T# that still holds an image can be such an old one.)
++void ImageHeap::LogEmpty(uint32_t index, const TextureCache::ImageDesc& desc) {
++	constexpr uint32_t LinesPerReason = 12;
++	const auto&            element = m_elements[index];
++	const std::string_view reason  = desc.refusal != nullptr ? desc.refusal : "no reason given";
++	const auto             name    = reason.substr(0, reason.find(':'));
++	auto                   found   = m_empty_counts.find(name);
++	if (found == m_empty_counts.end()) {
++		found = m_empty_counts.emplace(std::string(name), EmptyCount {}).first;
++	}
++	auto&      reported = found->second;
++	const auto hash     = KeyHash {}(element.key);
++	++reported.count;
++	if (reported.lines == LinesPerReason) {
++		if (std::has_single_bit(reported.count)) {
++			std::fprintf(stderr, "[kyty-table-texture] left empty %llu times so far: %s\n",
++			             static_cast<unsigned long long>(reported.count), found->first.c_str());
++		}
++		return;
++	}
++	const auto& words = element.key.value.dwords;
++	const auto  address = ((uint64_t {words[1] & 0xffu} << 32u) | words[0]) << 8u;
++	const bool  mapped  = m_context.IsMapped(address, 256u);
++	if (!m_empty_logged.try_emplace(hash, EmptyTexture {m_frame, mapped ? 0u : address}).second) {
++		return;
++	}
++	++reported.lines;
++	std::fprintf(stderr,
++	             "[kyty-table-texture] empty: T# %08x %08x %08x %08x %08x %08x %08x %08x, %u use(s), frame %u, in the "
++	             "table since frame %u: %.*s\n",
++	             words[0], words[1], words[2], words[3], words[4], words[5], words[6], words[7], element.refs, m_frame,
++	             element.frame, static_cast<int>(reason.size()), reason.data());
++	const auto& textures = m_context.GetTextureCache();
++	const auto* holder   = desc.refused_by ? textures.m_slot_images.try_get(desc.refused_by) : nullptr;
++	if (holder == nullptr) {
++		return;
++	}
++	uint32_t selected = 0, first = UINT32_MAX, last = 0;
++	for (const auto& other: m_elements) {
++		if (other.refs != 0u && other.image == desc.refused_by) {
++			++selected;
++			first = std::min(first, other.frame);
++			last  = std::max(last, other.frame);
++		}
++	}
++	const auto& info = holder->info;
++	std::fprintf(stderr,
++	             "[kyty-table-texture]   in its place: %#llx %ux%ux%u, %u level(s), %u layer(s), format %u, tile %u, "
++	             "drawn to: %d, written by the GPU: %d, last used %llu frame(s) ago, ",
++	             static_cast<unsigned long long>(info.data.address), info.extent.width, info.extent.height,
++	             info.extent.depth, info.resources.levels, info.resources.layers,
++	             static_cast<uint32_t>(info.guest_format), static_cast<uint32_t>(info.tile_mode),
++	             holder->usage.render_target ? 1 : 0, holder->IsGpuModified() ? 1 : 0,
++	             static_cast<unsigned long long>(textures.m_gc_tick - holder->tick_accessed_last));
++	if (selected == 0u) {
++		std::fprintf(stderr, "not from the table\n");
++	} else {
++		std::fprintf(stderr, "%u T#(s) in the table since frame %u to %u\n", selected, first, last);
++	}
++}
++
++void ImageHeap::LogFilled(const Key& key) {
++	if (m_empty_logged.empty()) return;
++	const auto found = m_empty_logged.find(KeyHash {}(key));
++	if (found == m_empty_logged.end()) return;
++	const auto& words = key.value.dwords;
++	std::fprintf(stderr, "[kyty-table-texture] has its image after %u frame(s): T# %08x %08x %08x %08x\n",
++	             m_frame - found->second.frame, words[0], words[1], words[2], words[3]);
++	m_empty_logged.erase(found);
++}
++
++// A texture whose memory was not mapped is not looked at again while its T# stays the same. Says so when that
++// memory has been mapped since.
++void ImageHeap::LogMapped() {
++	constexpr uint32_t Frames = 60;
++	if (m_empty_logged.empty() || m_frame - m_empty_checked < Frames) return;
++	m_empty_checked = m_frame;
++	for (auto& [hash, texture]: m_empty_logged) {
++		if (texture.unmapped != 0u && m_context.IsMapped(texture.unmapped, 256u)) {
++			std::fprintf(stderr, "[kyty-table-texture] the memory at %#llx is mapped now, its texture was left empty in "
++			             "frame %u\n", static_cast<unsigned long long>(texture.unmapped), texture.frame);
++			texture.unmapped = 0;
++		}
++	}
++}
++
++// One line for each format that the table's shaders cannot take.
++void ImageHeap::LogRefusedFormat(const View& view, uint32_t offset) {
++	const auto& words = view.memory.words;
++	if (words.size() < size_t {offset} + 8u || !IR::HasImageDescriptorType(words[offset + 3u])) return;
++	const auto format = (words[offset + 1u] >> 20u) & 0x1ffu;
++	if (m_refused_formats.test(format)) return;
++	DescriptorValue value {.dword_count = 8u};
++	std::copy_n(words.begin() + offset, value.dwords.size(), value.dwords.begin());
++	if (!IR::ImageTableRefusesFormat(m_profiles[view.profile], value)) return;
++	m_refused_formats.set(format);
++	std::fprintf(stderr,
++	             "[kyty-table-texture] textures of format %u are left empty, the first in frame %u: T# %08x %08x %08x "
++	             "%08x %08x %08x %08x %08x\n",
++	             format, m_frame, words[offset], words[offset + 1u], words[offset + 2u], words[offset + 3u],
++	             words[offset + 4u], words[offset + 5u], words[offset + 6u], words[offset + 7u]);
++}
++
+ void ImageHeap::WriteDescriptors() {
+ 	if (m_writes.empty()) return;
+ 	std::vector<vk::WriteDescriptorSet> writes(m_writes.size());
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/pipeline/imageHeap.h b/source/core/kyty/graphics/host_gpu/renderer/pipeline/imageHeap.h
+index 36a08f699054219ddcc26de9df26b797a84245d2..e7a3a26892b64169244ae10e56714a014f5aeb4c 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/pipeline/imageHeap.h
++++ b/source/core/kyty/graphics/host_gpu/renderer/pipeline/imageHeap.h
+@@ -2,12 +2,17 @@
+ #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_IMAGEHEAP_H_
+ 
+ #include "common/common.h"
++#include "graphics/host_gpu/renderer/cache/textureCache.h"
+ #include "graphics/host_gpu/renderer/image/image.h"
+ #include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
+ 
++#include <bitset>
+ #include <deque>
++#include <functional>
++#include <map>
+ #include <memory>
+ #include <mutex>
++#include <string>
+ #include <unordered_map>
+ #include <utility>
+ #include <vector>
+@@ -74,6 +79,17 @@ private:
+ 		uint32_t kind   = 0;
+ 		uint32_t refs   = 0;
+ 		State    state  = State::Live;
++		uint32_t frame  = 0; // when the table was first seen to hold it
++	};
++
++	// For the log: how often a texture was left empty for a reason, and how many of those got a line.
++	struct EmptyCount {
++		uint64_t count = 0;
++		uint32_t lines = 0;
++	};
++	struct EmptyTexture {
++		uint32_t frame    = 0;
++		uint64_t unmapped = 0; // its address when that was not mapped
+ 	};
+ 
+ 	struct Memory;
+@@ -150,6 +166,10 @@ private:
+ 	uint32_t Allocate(bool may_fail);
+ 	void     Resize(Memory& memory, uint64_t base, uint64_t size);
+ 	void     WriteDescriptors();
++	void     LogEmpty(uint32_t index, const TextureCache::ImageDesc& desc);
++	void     LogFilled(const Key& key);
++	void     LogMapped();
++	void     LogRefusedFormat(const View& view, uint32_t offset);
+ 
+ 	RenderContext&                       m_context;
+ 	PageManager&                         m_page_manager;
+@@ -173,6 +193,10 @@ private:
+ 	std::vector<uint32_t>                             m_dcc;
+ 	std::vector<std::pair<uint64_t, ImageId>>         m_away;
+ 	uint64_t                                          m_held_serial = 0;
++	std::map<std::string, EmptyCount, std::less<>>    m_empty_counts;
++	std::unordered_map<uint64_t, EmptyTexture>        m_empty_logged; // by the hash of their key
++	uint32_t                                          m_empty_checked = 0;
++	std::bitset<512>                                  m_refused_formats;
+ 	std::deque<std::pair<uint64_t, uint32_t>>         m_retired;
+ 	std::vector<std::pair<size_t, size_t>>            m_runs;
+ 	std::vector<uint32_t>                             m_scratch;
+diff --git a/source/core/kyty/graphics/shader/recompiler/ir/passes/ResourceMaterialization.cpp b/source/core/kyty/graphics/shader/recompiler/ir/passes/ResourceMaterialization.cpp
+index ba2977ed572badc499fc6cf972222e9e7e6c4ea7..a709f3a5619d6cb5f8a1c05415ca001b83ca2b16 100644
+--- a/source/core/kyty/graphics/shader/recompiler/ir/passes/ResourceMaterialization.cpp
++++ b/source/core/kyty/graphics/shader/recompiler/ir/passes/ResourceMaterialization.cpp
+@@ -1603,6 +1603,18 @@ bool ImageTableSlotCompatible(const ImageResource& root, const DescriptorValue&
+ 	       !Prospero::IsFmaskTextureFormat(format);
+ }
+ 
++bool ImageTableRefusesFormat(const ImageResource& root, const DescriptorValue& descriptor) {
++	const auto format = static_cast<Prospero::BufferFormat>((descriptor.dwords[1] >> 20u) & 0x1ffu);
++	if (Prospero::SampledTextureNumericClass(format) == root.numeric_class &&
++	    ImageConversionFormat(format) == root.conversion_format && !Prospero::IsFmaskTextureFormat(format)) {
++		return false;
++	}
++	auto plain      = descriptor;
++	plain.dwords[1] = (plain.dwords[1] & ~(0x1ffu << 20u)) |
++	                  (static_cast<uint32_t>(Prospero::BufferFormat::k8_8_8_8UNorm) << 20u);
++	return ImageTableSlotCompatible(root, plain);
++}
++
+ struct SamplerPlan {
+ 	struct Binding {
+ 		uint32_t     source;
+diff --git a/source/core/kyty/graphics/shader/recompiler/ir/passes/ResourceMaterialization.h b/source/core/kyty/graphics/shader/recompiler/ir/passes/ResourceMaterialization.h
+index eb89a9a82cf5e18b34021b527dd68170bc73f0ee..3d803fa82b981f80f149ca0d5c1f4bffb5b4d239 100644
+--- a/source/core/kyty/graphics/shader/recompiler/ir/passes/ResourceMaterialization.h
++++ b/source/core/kyty/graphics/shader/recompiler/ir/passes/ResourceMaterialization.h
+@@ -72,6 +72,8 @@ bool SpecializeDirectResources(const ResourcePlan& program, ResourceSnapshot& sn
+ bool ImageTableSlotCompatible(const ImageResource& root, const DescriptorValue& descriptor);
+ // Gives a texture of 32-bit integers in a table of float textures the float format that shows its bits.
+ void ViewIntegersAsFloats(const ImageResource& root, DescriptorValue& descriptor);
++// Whether nothing but its format keeps a texture out of an image table.
++bool ImageTableRefusesFormat(const ImageResource& root, const DescriptorValue& descriptor);
+ 
+ void ApplyResourceSpecialization(Program& program, const ResourceSpecialization& specialization);
+ 
