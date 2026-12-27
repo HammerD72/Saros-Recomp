@@ -724,6 +724,8 @@ def run_game(args, source, game, workspace, in_place):
         environment["__GL_SHADER_DISK_CACHE_PATH"] = str(driver_cache)
     if "__GL_SHADER_DISK_CACHE_SIZE" not in os.environ:
         environment["__GL_SHADER_DISK_CACHE_SIZE"] = "4294967296"
+    if optimized and is_01000:
+        provide_shader_code(game / PAKS, play, HERE / "pipelines" / (TITLE + "_" + VERSION + ".kpm"))
     prefetch_startup_files(play)
     watcher = None
     closed = None
@@ -750,6 +752,25 @@ def run_game(args, source, game, workspace, in_place):
     if status:
         raise RuntimeError(f"Saros exited with code 0x{status & 0xffffffff:08x}. See {workspace / 'last-game.log'}")
     return 0
+
+
+def provide_shader_code(paks, play, pipeline_list):
+    """Give the renderer the listed shaders from the game files, so that it compiles them before they are drawn.
+
+    The renderer searches the game files itself, but cannot unpack their Oodle compression.
+    The game also runs without this step, with more stutter, so a failure is only reported."""
+    tool = TOOLS / "shader_code.exe"
+    if not tool.is_file():
+        return
+    try:
+        result = subprocess.run([tool, paks, play / "_PipelineCache" / (pipeline_list.stem + ".code"), pipeline_list],
+                                capture_output=True, text=True, errors="replace", timeout=120)
+    except (OSError, subprocess.SubprocessError) as error:
+        print(f"The game's shaders could not be read ahead of time: {error}", flush=True)
+        return
+    message = (result.stdout + result.stderr).strip()
+    if message:
+        print(message, flush=True)
 
 
 def prefetch_startup_files(play, budget_bytes=320 * 1024 * 1024):

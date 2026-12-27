@@ -46,6 +46,8 @@ def assemble(a):
         verify(path, expected)
     if a.xiso:
         verify(a.xiso, XISO)
+    if bool(a.shader_code) != bool(a.shader_code_notices):
+        raise ValueError("Pass --shader-code and --shader-code-notices together.")
     kit = a.output.resolve()
     kit.mkdir(parents=True, exist_ok=False)
     tools = kit / "tools"
@@ -53,7 +55,10 @@ def assemble(a):
     libs = kit / "runtime/libs"
     libs.mkdir(parents=True)
     licenses.mkdir()
-    for label, source in (("host", a.host_notices), ("renderer", a.renderer_notices)):
+    notices = [("host", a.host_notices), ("renderer", a.renderer_notices)]
+    if a.shader_code:
+        notices.append(("shader_code", a.shader_code_notices))
+    for label, source in notices:
         if not source.is_dir() or not any(p.is_file() for p in source.rglob("*")):
             raise ValueError(f"Missing {label} notices in {source}")
         shutil.copytree(source, licenses / label)
@@ -95,6 +100,8 @@ def assemble(a):
         (tools / "repak.exe").write_bytes(repak.read("repak.exe"))
     shutil.copyfile(a.relinker, tools / "relinker.exe")
     shutil.copyfile(a.unwrap, tools / "unwrap_self.py")
+    if a.shader_code:
+        shutil.copyfile(a.shader_code, tools / "shader_code.exe")
     shutil.copyfile(HERE / "display.ini", kit / "display.ini")
     if a.xiso:
         with zipfile.ZipFile(a.xiso) as archive:
@@ -114,6 +121,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--performance-renderer", type=Path, help="November 30 performance build of kyty_gpu.prx")
     parser.add_argument("--xiso", type=Path, help="Optional SimpleXisoDrive 1.6.0 win-x64 release ZIP")
+    parser.add_argument("--shader-code", type=Path, help="Optional shader_code.exe built from drop_in/shader_code")
+    parser.add_argument("--shader-code-notices", type=Path, help="Folder with the license texts for shader_code.exe")
     for flag in ("output", "manifest", "libs", "relinker", "unwrap", "python-zip", "pywin32", "repak", "cxx",
                  "host-notices", "renderer-notices"):
         parser.add_argument("--" + flag, required=True, type=Path)

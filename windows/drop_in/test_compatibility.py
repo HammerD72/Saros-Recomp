@@ -1,5 +1,6 @@
 """Windows launcher regression checks using small, locally generated fixtures."""
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -586,6 +587,36 @@ with mounted_archive(*map(Path, sys.argv[2:])):
             reloaded = pc_settings.load(cfg)
             self.assertEqual(reloaded["display", "language"], "2")
             self.assertEqual(pc_settings.applied(reloaded, "env")["ANYPS5_LANGUAGE"], "2")
+
+    def test_shader_code_helper_is_optional_and_never_stops_the_launch(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            pipeline_list = root / "PPSA07631_01.000.000.kpm"
+            with patch.object(play, "TOOLS", root), patch.object(play.subprocess, "run") as run, patch("builtins.print") as said:
+                play.provide_shader_code(root / "paks", root / "play", pipeline_list)
+                run.assert_not_called()
+                (root / "shader_code.exe").touch()
+                run.return_value = subprocess.CompletedProcess([], 2, "", "no readable container")
+                play.provide_shader_code(root / "paks", root / "play", pipeline_list)
+                self.assertEqual(run.call_args.args[0],
+                                 [root / "shader_code.exe", root / "paks",
+                                  root / "play/_PipelineCache/PPSA07631_01.000.000.code", pipeline_list])
+                for error in (OSError("blocked"), subprocess.TimeoutExpired("shader_code.exe", 120)):
+                    run.side_effect = error
+                    play.provide_shader_code(root / "paks", root / "play", pipeline_list)
+                self.assertEqual(said.call_count, 3)
+
+    def test_recorded_pipelines_are_added_to_the_list_once_and_after_their_modules(self):
+        spec = importlib.util.spec_from_file_location("merge_lists", play.HERE / "pipelines" / "merge_lists.py")
+        merge_lists = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(merge_lists)
+        base = ["M 01 vs code=a", "P 01 -"]
+        self.assertEqual(merge_lists.merge(base, [base + ["M 02 ps code=b", "P 01 02"], ["M 02 ps code=b"]]),
+                         ["M 01 vs code=a", "M 02 ps code=b", "P 01 -", "P 01 02"])
+        with self.assertRaises(SystemExit):
+            merge_lists.merge(base, [["M 01 vs code=c"]])
+        kit = merge_lists.read(play.HERE / "pipelines" / "PPSA07631_01.000.000.kpm")
+        self.assertEqual(merge_lists.merge(kit, [kit]), kit)
 
     def test_supported_versions_and_recomplauncher_manifest_consistency(self):
         self.assertIn("01.000.000", play.SUPPORTED_VERSIONS)

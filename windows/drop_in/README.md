@@ -57,6 +57,8 @@ The packaging script accepts a manifest with flat host library filenames and the
 
 The assembler checks the pinned Python, pywin32 and repak archives and the original LF-encoded unwrap script before extraction. Pass `--xiso release_1.6.0_win-x64.zip` to include the verified mount helper and its license. The assembler compiles the Windows entry point with MinGW and checks imports using the embedded interpreter.
 
+Pass `--shader-code shader_code.exe` and `--shader-code-notices FOLDER` to include the optional [shader reader](shader_code/README.md). It unpacks the shaders named in the kit's pipeline list from the player's own game files, so the renderer can compile them before they are drawn. A kit without it still runs, with more stutter on the first visit to each scene.
+
 | Packaging input | Source |
 | --- | --- |
 | Windows x64 embedded Python 3.13.17 | [Python embeddable ZIP](https://www.python.org/ftp/python/3.13.17/python-3.13.17-embed-amd64.zip) |
