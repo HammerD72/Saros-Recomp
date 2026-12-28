@@ -2,7 +2,7 @@
 
 A patch for the performance renderer of [PC Kit v0.4.0 RC3](../pc-kit-rc3/README.md). With it, the launcher can build all shaders on the kit's list once, before the game starts, in a process of its own and without a window. The launcher's part is [prepare_shaders.py](../../drop_in/prepare_shaders.py).
 
-**Status: built and measured without the game, not yet tried in the game.**
+**Status: built, measured without the game, and in use in more than 80 runs of the start of the prologue on one PC** (December 27 and 28, together with the [renderer fixes](https://github.com/HammerD72/Saros-Recomp/pull/8)).
 
 ## Why
 
@@ -15,6 +15,7 @@ RC3 builds the shaders on its list while the game is already starting. That work
 - The launcher remembers for which renderer, list, settings and graphics driver it was done, and does it again only when one of them changes.
 - A failure never keeps the game from starting. After two failures with the same files the launcher leaves the step out.
 - When everything is prepared, the launcher tells the renderer so with `KYTY_LIST_PREPARED=1`. The renderer then no longer creates every pipeline of the list at the start and keeps it, but creates each one when the game first uses it. The driver has it in its cache, so that takes a fraction of a millisecond, and the game needs less memory.
+- With that setting it also sends `KYTY_ASYNC_COMPUTE=0`. RC3 leaves a compute shader that looks like a particle effect out of the frame until its pipeline exists, and drops its work for good when the game asks for it only once. The shaders that unpack the scenery look like that too. When pipelines are created at their first use, the first upload of the scenery was therefore lost every time: walls were missing, or came and went with the distance. Found on December 28. Before, the big walls beside the first gate were missing in 3 of 3 runs, after loading a saved game and restarting the cycle. With the setting they were there in 2 of 2. Patch 41 of the renderer fixes corrects the rule itself.
 - A start without this step works as before. `KYTY_PREPARE_THREADS` sets the number of threads for the preparation. The default is half of the processor's threads.
 
 ## Measured

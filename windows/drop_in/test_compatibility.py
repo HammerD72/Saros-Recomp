@@ -878,7 +878,7 @@ open(play + "/_PipelineCache/PPSA07631.bin", "w").close()
                     environment = {}
                     with patch.object(play.prepare_shaders, "prepare", return_value=ready):
                         self.assertTrue(captured_launch["before_start"](environment))
-                    self.assertEqual(environment, {"KYTY_LIST_PREPARED": "1"} if ready else {})
+                    self.assertEqual(environment, {"KYTY_LIST_PREPARED": "1", "KYTY_ASYNC_COMPUTE": "0"} if ready else {})
 
                 # The longer list is only for a renderer that can prepare it, and not when the player leaves that step out.
                 lists = {name: (play.HERE / "pipelines" / name / "PPSA07631_01.000.000.kpm").read_bytes() for name in ("", "long")}

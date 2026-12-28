@@ -745,6 +745,10 @@ def run_game(args, source, game, workspace, in_place):
                 else prepare_shaders.space_pressed)
             if ready:  # The driver has all of them now, so the game takes each one when it needs it. That saves memory.
                 final_environment["KYTY_LIST_PREPARED"] = "1"
+                # RC3 leaves out compute work that looks like a particle effect until its pipeline exists. Now none exists
+                # before its first use, and the first upload of the scenery looks like one: walls were missing for the
+                # whole session. Waiting is no problem here, a prepared pipeline takes 0.3 ms on average.
+                final_environment["KYTY_ASYNC_COMPUTE"] = "0"
         return not only_shaders
 
     watcher = None
