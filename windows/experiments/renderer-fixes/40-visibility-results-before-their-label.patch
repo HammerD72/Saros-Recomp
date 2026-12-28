@@ -1,0 +1,112 @@
+diff --git a/source/core/kyty/graphics/guest_gpu/graphicsRun.cpp b/source/core/kyty/graphics/guest_gpu/graphicsRun.cpp
+index 33b589a32d190401a309007a3cd9c1e2113c4f9d..ef0918ef00555ed0cffae85cc086650fbefcbafe 100644
+--- a/source/core/kyty/graphics/guest_gpu/graphicsRun.cpp
++++ b/source/core/kyty/graphics/guest_gpu/graphicsRun.cpp
+@@ -5728,6 +5728,7 @@ bool CommandProcessor::WriteAtCompletion(uint64_t address, uint32_t size, const
+ 		    namespace History = Common::ReleaseLabelHistory;
+ 		    const uint64_t       written = known ? data : Sync::ReadReferenceClock();
+ 		    const History::Scope publication(issue, History::Path::Deferred, address, &written, size);
++		    m_renderer.GetOcclusionQueries().PublishBeforeLabel();
+ 		    g_pending_labels.Forget(pending);
+ 		    m_renderer.WriteFromCompletion(reinterpret_cast<void*>(address), &written, size);
+ 		    NoteLabelWritten(LabelClockNs() - reached, m_renderer.GetBufferCache().IsRegionGpuModified(address, size));
+@@ -5900,7 +5901,9 @@ void CommandProcessor::ExecuteReleaseMem(uint32_t data_sel, bool interrupt, void
+ 		const bool     deferable = data_sel <= 3 && GuestRange {vaddr, size}.Valid();
+ 		const bool     gpu_page  = deferable && buffers.IsRegionGpuModified(vaddr, size);
+ #if defined(ANYPS5_KYTY)
+-		const bool around = gpu_page && m_labels_around_gpu_writes && labels_pending() != 0 &&
++		// Behind queries a label on a page that the GPU has written waits as well.
++		const bool around = gpu_page && m_labels_around_gpu_writes &&
++		                    (labels_pending() != 0 || OcclusionQueries::CountersBeforeLabels()) &&
+ 		                    !buffers.HasGpuDirtyBytes(vaddr, size) &&
+ 		                    LibKernel::Memory::FindBackingPointer(vaddr, size) != nullptr;
+ #else
+@@ -5921,6 +5924,9 @@ void CommandProcessor::ExecuteReleaseMem(uint32_t data_sel, bool interrupt, void
+ 			s_deferred_labels.fetch_add(1, std::memory_order_relaxed);
+ #endif
+ 			auto write_deferred = [this, address, data, data_sel, issue] {
++#if defined(ANYPS5_KYTY)
++				m_renderer.GetOcclusionQueries().PublishBeforeLabel();
++#endif
+ 				const auto publish = [&](const auto& value) {
+ 					const History::Scope publication(issue, History::Path::Deferred, reinterpret_cast<uint64_t>(address),
+ 					                                 &value, sizeof(value));
+@@ -5952,7 +5958,12 @@ void CommandProcessor::ExecuteReleaseMem(uint32_t data_sel, bool interrupt, void
+ 			}
+ 			return;
+ 		}
++#if defined(ANYPS5_KYTY)
++		if (labels_pending() != 0 ||
++		    (OcclusionQueries::CountersBeforeLabels() && m_renderer.GetOcclusionQueries().HasPendingDumps())) {
++#else
+ 		if (labels_pending() != 0) {
++#endif
+ 			auto&      scheduler = GetScheduler();
+ 			const auto tick      = scheduler.CurrentTick();
+ #if defined(ANYPS5_KYTY)
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/occlusionQueries.cpp b/source/core/kyty/graphics/host_gpu/renderer/occlusionQueries.cpp
+index 8b0d1afa8c0ac5a02c475597818c0c95325e1384..45297e8963fab466fe849bd7d683f6aa923dc2ec 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/occlusionQueries.cpp
++++ b/source/core/kyty/graphics/host_gpu/renderer/occlusionQueries.cpp
+@@ -203,6 +203,22 @@ void OcclusionQueries::PublishCompleted(bool refresh) {
+ 	}
+ }
+ 
++#if defined(ANYPS5_KYTY)
++bool OcclusionQueries::CountersBeforeLabels() {
++	static const bool enabled = [] {
++		const char* value = std::getenv("KYTY_COUNTERS_BEFORE_LABELS");
++		return value == nullptr || value[0] != '0';
++	}();
++	return enabled;
++}
++
++void OcclusionQueries::PublishBeforeLabel() {
++	if (m_pool != nullptr && CountersBeforeLabels()) {
++		PublishCompleted(true);
++	}
++}
++#endif
++
+ void OcclusionQueries::OnUnmap(uint64_t address, uint64_t size) {
+ 	std::lock_guard lock(m_mutex);
+ 	for (auto& pending: m_pending) {
+@@ -234,8 +250,18 @@ void OcclusionQueries::Dump(CommandScheduler& scheduler, uint64_t address) {
+ 	NotePendingPages(address, seq);
+ 	if (tick != m_completion_tick) {
+ 		m_completion_tick = tick;
+-		scheduler.DeferPriorityOperation([this] { PublishCompleted(true); }, address,
+-		                                 OcclusionCounters::DumpSize);
++#if defined(ANYPS5_KYTY)
++		// For exactly this tick.  DeferPriorityOperation books what comes first in a tick with the tick before: that one
++		// ends before these counters are ready, and no later query of this tick asks again.
++		if (CountersBeforeLabels()) {
++			scheduler.DeferPriorityOperationAfter(tick, [this] { PublishCompleted(true); }, address,
++			                                      OcclusionCounters::DumpSize);
++		} else
++#endif
++		{
++			scheduler.DeferPriorityOperation([this] { PublishCompleted(true); }, address,
++			                                 OcclusionCounters::DumpSize);
++		}
+ 	}
+ 	PublishCompleted(false);
+ 	if (m_segments.Counting() && buffer.IsRendering()) {
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/occlusionQueries.h b/source/core/kyty/graphics/host_gpu/renderer/occlusionQueries.h
+index d7605360a3a346499869b17cf1f7443f03144d85..f311b6256fb55fafda8a1a691c2d8766c651f02d 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/occlusionQueries.h
++++ b/source/core/kyty/graphics/host_gpu/renderer/occlusionQueries.h
+@@ -121,6 +121,13 @@ public:
+ 	void OnEndRendering(const CommandRecorder& recorder);
+ 	void OnFrame();
+ 	void PublishCompleted(bool refresh);
++#if defined(ANYPS5_KYTY)
++	// Before a label is written at the completion of a tick, on the thread that writes it: writes the counters of every
++	// query the GPU is done with, so that the game finds them once it has seen the label.
++	void PublishBeforeLabel();
++	// KYTY_COUNTERS_BEFORE_LABELS=0 leaves the order to chance, as before.
++	[[nodiscard]] static bool CountersBeforeLabels();
++#endif
+ 	void OnUnmap(uint64_t address, uint64_t size);
+ 	[[nodiscard]] bool HasPendingDumps() const {
+ 		std::lock_guard lock(m_mutex);

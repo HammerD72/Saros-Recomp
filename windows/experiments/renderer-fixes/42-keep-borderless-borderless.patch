@@ -1,0 +1,106 @@
+diff --git a/source/core/kyty/graphics/host_gpu/graphicContext.h b/source/core/kyty/graphics/host_gpu/graphicContext.h
+index 9a8a408647431c7aa86ecb9676bf68051ac98ad7..7478d36f4b07ad113d629c2a96c09eb3cb980d2f 100644
+--- a/source/core/kyty/graphics/host_gpu/graphicContext.h
++++ b/source/core/kyty/graphics/host_gpu/graphicContext.h
+@@ -47,6 +47,8 @@ struct GraphicContext {
+ 	bool                               r8g8_srgb_views                       = false;
+ 	bool                               r4g4b4a4_render_targets               = false;
+ 	bool                               conditional_rendering_enabled         = false;
++	bool                               surface_capabilities2_enabled         = false; // of the instance
++	bool                               full_screen_control_enabled           = false; // VK_EXT_full_screen_exclusive
+ 	bool                               sampler_filter_minmax_enabled         = false;
+ 	bool                               occlusion_queries_enabled             = false;
+ 	bool                               occlusion_query_precise_enabled       = false;
+diff --git a/source/core/kyty/graphics/presentation/window/swapchain.cpp b/source/core/kyty/graphics/presentation/window/swapchain.cpp
+index 4c194ad516ca1b3a120da4a2b911000c5c7499fe..15f1222a4e312f21c273894e64ad535ee594d41a 100644
+--- a/source/core/kyty/graphics/presentation/window/swapchain.cpp
++++ b/source/core/kyty/graphics/presentation/window/swapchain.cpp
+@@ -37,6 +37,7 @@
+ #include <fmt/format.h>
+ #include <limits>
+ #include <memory>
++#include <string_view>
+ #include <vector>
+ #include <vulkan/vk_platform.h>
+ 
+@@ -415,6 +416,27 @@ vk::SurfaceFormatKHR Swapchain::SelectFormat() {
+ 	EXIT("no supported UNORM swapchain format\n");
+ }
+ 
++// A window that covers the screen is taken by some drivers (NVIDIA) as exclusive fullscreen: the screen goes black at every
++// switch to another window, and nothing can be shown above the game. The launcher's mode "borderless" is meant to avoid that,
++// so the driver may do it only in the mode "exclusive". KYTY_EXCLUSIVE_FULLSCREEN=1 leaves the choice to the driver, as before.
++static bool DriverMayTakeTheScreen() {
++	static const bool may = [] {
++		if (const char* value = std::getenv("KYTY_EXCLUSIVE_FULLSCREEN"); value != nullptr && *value != '\0') {
++			return std::string_view(value) != "0";
++		}
++		const char* mode = std::getenv("SAROS_EXCLUSIVE_1440P120");
++		return mode != nullptr && std::string_view(mode) == "1";
++	}();
++	return may;
++}
++
++// VkSurfaceFullScreenExclusiveInfoEXT, which Vulkan declares only together with windows.h
++struct FullScreenExclusiveInfo {
++	VkStructureType sType               = VK_STRUCTURE_TYPE_SURFACE_FULL_SCREEN_EXCLUSIVE_INFO_EXT;
++	const void*     pNext               = nullptr;
++	int32_t         fullScreenExclusive = 2; // VK_FULL_SCREEN_EXCLUSIVE_DISALLOWED_EXT
++};
++
+ void Swapchain::Create() {
+ 	auto& graphics = m_window.graphic_ctx;
+ 	EXIT_IF(graphics.device == nullptr);
+@@ -492,6 +514,10 @@ void Swapchain::Create() {
+ 		create_info.presentMode = vk::PresentModeKHR::eFifo;
+ 	}
+ 	create_info.clipped = VK_TRUE;
++	const FullScreenExclusiveInfo stay_a_window {};
++	if (graphics.full_screen_control_enabled && !DriverMayTakeTheScreen()) create_info.pNext = &stay_a_window;
++	std::fprintf(stderr, "[present] %ux%u, exclusive fullscreen %s\n", m_extent.width, m_extent.height,
++	             create_info.pNext != nullptr ? "forbidden" : "left to the driver");
+ 	RequireVulkanSuccess(graphics.device.createSwapchainKHR(&create_info, nullptr, &m_handle),
+ 	                     "vkCreateSwapchainKHR");
+ 	EXIT_IF(m_handle == nullptr);
+diff --git a/source/core/kyty/graphics/presentation/window/vulkanWindow.cpp b/source/core/kyty/graphics/presentation/window/vulkanWindow.cpp
+index b220420305f6be23ea95c4a554394292a31804e6..0e449c55f7bfebcc99a22d8f23b410db11530c8e 100644
+--- a/source/core/kyty/graphics/presentation/window/vulkanWindow.cpp
++++ b/source/core/kyty/graphics/presentation/window/vulkanWindow.cpp
+@@ -436,6 +436,8 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
+ 	       image_atomic_int64, conditional_rendering, barycentric, compute_derivatives,
+ 	       acceleration_structure, ray_query, cooperative_matrix, float8] = supported;
+ 	graphics.memory_budget_ext_enabled = add(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
++	graphics.full_screen_control_enabled =
++	    graphics.surface_capabilities2_enabled && add("VK_EXT_full_screen_exclusive");
+ 	graphics.external_memory_host_enabled = add(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
+ 	add(VK_EXT_DEPTH_RANGE_UNRESTRICTED_EXTENSION_NAME);
+ 	const bool extended_dynamic_state = add(VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME);
+@@ -1141,6 +1143,8 @@ void WindowContext::CreateVulkan() {
+ 		default: EXIT("Could not create a Vulkan instance (for unknown reasons)");
+ 	}
+ 	VULKAN_HPP_DEFAULT_DISPATCHER.init(graphic_ctx.instance);
++	graphic_ctx.surface_capabilities2_enabled =
++	    HasExtension(r.required_extensions, "VK_KHR_get_surface_capabilities2");
+ 
+ 	if (r.enable_validation_layers) {
+ 		dbg_create_info.pNext = nullptr;
+diff --git a/source/core/libs/prx/libSceAgcDriver/KytyShim/src/VideoOut.cpp b/source/core/libs/prx/libSceAgcDriver/KytyShim/src/VideoOut.cpp
+index 4404d1e5aee71977b1be39bb218dd584db2af196..7a46f6b0932b161209b2f0bedfd37421d6aae1b5 100644
+--- a/source/core/libs/prx/libSceAgcDriver/KytyShim/src/VideoOut.cpp
++++ b/source/core/libs/prx/libSceAgcDriver/KytyShim/src/VideoOut.cpp
+@@ -290,6 +290,15 @@ std::vector<const char*> SurfaceInstanceExtensions(PFN_vkGetInstanceProcAddr pro
+         }
+     }
+     if (enabled.empty() || enabled.front() != Candidates[0] || enabled.size() == 1) EXIT("kyty presentation: the Vulkan loader offers no window surface extension (win32 on Windows; xlib, xcb or wayland on Linux)\n");
++#ifdef _WIN32
++    // Needed by VK_EXT_full_screen_exclusive, with which the swapchain keeps a borderless window borderless.
++    for (const auto& extension : available) {
++        if (std::strcmp(extension.extensionName, "VK_KHR_get_surface_capabilities2") == 0) {
++            enabled.push_back("VK_KHR_get_surface_capabilities2");
++            break;
++        }
++    }
++#endif
+     return enabled;
+ }
+ 

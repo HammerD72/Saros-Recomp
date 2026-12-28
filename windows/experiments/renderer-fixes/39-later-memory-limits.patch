@@ -1,0 +1,21 @@
+diff --git a/source/core/kyty/graphics/host_gpu/memoryLimits.h b/source/core/kyty/graphics/host_gpu/memoryLimits.h
+index 4587b990b9561c2078ecbd9b485895bab080bf8a..6cc60e105eee26ecd320b1737f75256c3d20c600 100644
+--- a/source/core/kyty/graphics/host_gpu/memoryLimits.h
++++ b/source/core/kyty/graphics/host_gpu/memoryLimits.h
+@@ -14,12 +14,13 @@ struct MemoryLimits {
+ 	uint64_t critical = 0; // also buffers the GPU has written, which makes the renderer wait for the GPU
+ };
+ 
+-// KYTY_LATE_MEMORY_LIMITS=1: count the memory as short only when little of it is left. The usual limits want 60 % of
+-// 8 GiB to stay free. That makes a card with 12 GB short of memory from about 5 GiB in use, which Saros needs all the time.
++// Count the memory as short only when little of it is left. The limits before wanted 60 % of 8 GiB to stay free. That makes a
++// card with 12 GB short of memory from about 5 GiB in use, and Saros needs 6 to 8 GiB: the collector then released 650 buffers
++// and 20 pictures a second, and the game loaded most of them again. KYTY_LATE_MEMORY_LIMITS=0 is the old way.
+ [[nodiscard]] inline bool LateMemoryLimits() noexcept {
+ 	static const bool on = [] {
+ 		const char* value = std::getenv("KYTY_LATE_MEMORY_LIMITS");
+-		return value != nullptr && value[0] == '1';
++		return value == nullptr || value[0] != '0';
+ 	}();
+ 	return on;
+ }
