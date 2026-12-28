@@ -1,0 +1,154 @@
+diff --git a/source/core/libs/prx/libSceAgcDriver/KytyShim/dll/DllBridge.cpp b/source/core/libs/prx/libSceAgcDriver/KytyShim/dll/DllBridge.cpp
+index 99d3f2e41baf002a8d644d8c5f24f582e8b993cf..f864d3771011183406f84b191329364ac436b788 100644
+--- a/source/core/libs/prx/libSceAgcDriver/KytyShim/dll/DllBridge.cpp
++++ b/source/core/libs/prx/libSceAgcDriver/KytyShim/dll/DllBridge.cpp
+@@ -57,6 +57,7 @@ extern "C" void AgcDriverTracePresent_nid_postfix(std::uint32_t width, std::uint
+ 
+ namespace KytyShim {
+ void StartPgoWriter();
++void GiveThreadsTheirMeasuringMemory();
+ }
+ 
+ namespace Libs::LibKernel::Memory::Shim {
+@@ -417,6 +418,10 @@ extern "C" KytyDllStatus KytyDllCreate(const KytyDllHost* host, const KytyDllApi
+     *api = MakeApi();
+     static std::once_flag pgo;
+     std::call_once(pgo, [] { KytyShim::StartPgoWriter(); });
++#ifdef _WIN32
++    static std::once_flag measuring;
++    std::call_once(measuring, [] { KytyShim::GiveThreadsTheirMeasuringMemory(); });
++#endif
+     return KYTY_DLL_OK;
+ }
+ 
+diff --git a/source/core/libs/prx/libSceAgcDriver/KytyShim/src/MeasuringMemory.cpp b/source/core/libs/prx/libSceAgcDriver/KytyShim/src/MeasuringMemory.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..9613f3916265419f57fbf38ee5397cb05d4692e2
+--- /dev/null
++++ b/source/core/libs/prx/libSceAgcDriver/KytyShim/src/MeasuringMemory.cpp
+@@ -0,0 +1,125 @@
++// Commands that are only measured, and the threads that measure them at the same time.
++//
++// Unreal builds the state of a pipeline as a block of commands, and it builds each block twice.  The first time it only counts:
++// the command buffer is empty, and its function for a full buffer adds up the sizes and hands out the same 2 KiB of the program's
++// own memory again and again.  Nobody reads those commands, so it does no harm on the console that several threads write over each
++// other's there.
++//
++// Here it does.  The functions that put an address into a finished command look at the command first, and when another thread has
++// just put a different one in its place, the game ends: "sceAgcWriteDataPatchSetAddressOrOffset: not a WRITE_DATA packet".  With
++// Saros that was about one launch in fifteen, mostly while loading.
++//
++// So the function for a full buffer is replaced by one that does the same with memory of the thread's own.  It is known by the
++// hash of its code.  KYTY_MEASURING_MEMORY=0 leaves the game as it is.
++
++#ifdef _WIN32
++
++#include <windows.h>
++
++#include <atomic>
++#include <bit>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <xxhash.h>
++
++namespace KytyShim {
++
++namespace {
++
++constexpr std::uint32_t MostWords = 0x200;
++
++struct CommandBuffer {
++    std::uint64_t begin, end, up, down;
++    std::uint64_t full, user;
++    std::uint32_t reserved;
++};
++static_assert(offsetof(CommandBuffer, reserved) == 0x30);
++
++// Two threads in here within this many ticks of the performance counter, a microsecond, would have shared the memory.
++std::int64_t g_close = 10;
++
++void NoteUse() {
++    static std::atomic<std::int64_t> lastTime {0};
++    static std::atomic<DWORD> lastThread {0};
++    static std::atomic<std::uint64_t> shared {0};
++    LARGE_INTEGER now;
++    QueryPerformanceCounter(&now);
++    const DWORD thread = GetCurrentThreadId();
++    const std::int64_t before = lastTime.exchange(now.QuadPart, std::memory_order_relaxed);
++    if (lastThread.exchange(thread, std::memory_order_relaxed) == thread || now.QuadPart - before > g_close) return;
++    const std::uint64_t count = shared.fetch_add(1, std::memory_order_relaxed) + 1;
++    if (std::has_single_bit(count)) {
++        std::fprintf(stderr, "[measuring-memory] two threads measured commands within a microsecond, %llu times so far\n",
++                     static_cast<unsigned long long>(count));
++    }
++}
++
++__attribute__((sysv_abi)) bool Measure(CommandBuffer* buffer, std::uint32_t words, std::uint32_t* bytes) {
++    if (words > MostWords) return false;
++    alignas(64) static thread_local std::uint32_t memory[MostWords];
++    NoteUse();
++    *bytes += words * 4u;
++    buffer->begin = buffer->up = reinterpret_cast<std::uint64_t>(memory);
++    buffer->end = buffer->down = reinterpret_cast<std::uint64_t>(memory + words);
++    buffer->reserved = 0;
++    return true;
++}
++
++// The function in the programs that are known: where it is, its length, the place of the address in it, which is left out of the
++// hash, and the hash.
++struct Known {
++    const char* program;
++    std::uint32_t offset, length, address;
++    std::uint64_t hash;
++};
++constexpr Known Programs[] = {
++    {"Saros 01.000", 0xb5f10, 67, 26, 0x8ed4c798c4cf2bcbull},
++};
++
++bool Matches(const std::uint8_t* image, const Known& known) {
++    MEMORY_BASIC_INFORMATION memory {};
++    const auto* code = image + known.offset;
++    if (VirtualQuery(code, &memory, sizeof(memory)) != sizeof(memory) || memory.State != MEM_COMMIT || memory.AllocationBase != image ||
++        (memory.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0 ||
++        code + known.length > static_cast<const std::uint8_t*>(memory.BaseAddress) + memory.RegionSize) {
++        return false;
++    }
++    std::uint8_t bytes[128];
++    static_assert(Programs[0].length <= sizeof(bytes));
++    std::memcpy(bytes, code, known.length);
++    std::memset(bytes + known.address, 0, 4);
++    return XXH3_64bits(bytes, known.length) == known.hash;
++}
++
++}
++
++void GiveThreadsTheirMeasuringMemory() {
++    if (const char* value = std::getenv("KYTY_MEASURING_MEMORY"); value != nullptr && value[0] == '0') return;
++    auto* image = reinterpret_cast<std::uint8_t*>(GetModuleHandleW(nullptr));
++    for (const auto& known: Programs) {
++        if (image == nullptr || !Matches(image, known)) continue;
++        LARGE_INTEGER frequency;
++        if (QueryPerformanceFrequency(&frequency)) g_close = frequency.QuadPart / 1'000'000 + 1;
++        // mov rax, Measure; jmp rax
++        std::uint8_t jump[12] {0x48, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xe0};
++        const auto target = reinterpret_cast<std::uint64_t>(&Measure);
++        std::memcpy(jump + 2, &target, sizeof(target));
++        auto* code = image + known.offset;
++        DWORD before = 0;
++        if (!VirtualProtect(code, sizeof(jump), PAGE_EXECUTE_READWRITE, &before)) {
++            std::fprintf(stderr, "[measuring-memory] %s: its code cannot be changed (%lu)\n", known.program, GetLastError());
++            return;
++        }
++        std::memcpy(code, jump, sizeof(jump));
++        VirtualProtect(code, sizeof(jump), before, &before);
++        FlushInstructionCache(GetCurrentProcess(), code, sizeof(jump));
++        std::fprintf(stderr, "[measuring-memory] %s: each thread measures its commands in memory of its own\n", known.program);
++        return;
++    }
++}
++
++}
++
++#endif
