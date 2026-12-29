@@ -1,0 +1,465 @@
+diff --git a/source/core/kyty/graphics/guest_gpu/graphicsRun.cpp b/source/core/kyty/graphics/guest_gpu/graphicsRun.cpp
+index ef0918ef00555ed0cffae85cc086650fbefcbafe..4d806ee9d8d3afb3068aea804d1a9c703a5e535c 100644
+--- a/source/core/kyty/graphics/guest_gpu/graphicsRun.cpp
++++ b/source/core/kyty/graphics/guest_gpu/graphicsRun.cpp
+@@ -1,4 +1,5 @@
+ #include "common/frameCensus.h"
++#include "graphics/host_gpu/renderer/cardTime.h"
+ #include "graphics/host_gpu/renderer/cache/execReadTrace.h"
+ #include "graphics/host_gpu/bdaSubmissionSync.h"
+ #include "graphics/guest_gpu/graphicsRun.h"
+@@ -3068,6 +3069,12 @@ void CommandProcessor::WriteReferenceClock(uint64_t dst_address, uint32_t num_by
+ 	const auto sequence = EmitCallback([this, dst_address, num_bytes] {
+ 		const Common::FrameCensus::SiteTag site("reference clock");
+ #if defined(ANYPS5_KYTY)
++		if (CardTime::Enabled()) {
++			// Written like any other label, without handing the work over to the card for it.
++			ExecuteReleaseMem(num_bytes == sizeof(uint32_t) ? 1u : 2u, false, reinterpret_cast<void*>(dst_address),
++			                  GetScheduler().CardTimeAnswer(dst_address, IsAsyncComputeQueue(), Sync::ReadReferenceClock()), 0);
++			return;
++		}
+ 		SettlePendingLabels(GetScheduler(), dst_address, num_bytes);
+ #endif
+ 		auto& buffers = m_renderer.GetBufferCache();
+@@ -5810,6 +5817,13 @@ void CommandProcessor::ExecuteReleaseMem(uint32_t data_sel, bool interrupt, void
+                                          uint64_t data, uint32_t interrupt_context_id) {
+ 	const Common::FrameCensus::SiteTag site("release mem");
+ 	(void)CurrentBuffer().Handle();
++#if defined(ANYPS5_KYTY)
++	if (data_sel == 3 && CardTime::Enabled()) {
++		data     = GetScheduler().CardTimeAnswer(reinterpret_cast<uint64_t>(address), IsAsyncComputeQueue(),
++		                                         Sync::ReadReferenceClock());
++		data_sel = 2;
++	}
++#endif
+ 
+ 	namespace History = Common::ReleaseLabelHistory;
+ 	const auto issue = data_sel >= 1 && data_sel <= 3
+@@ -6240,6 +6254,8 @@ void CommandProcessor::Flip(int handle, int index, int flip_mode, int64_t flip_a
+ 		m_renderer.GetOcclusionQueries().OnFrame();
+ #if defined(ANYPS5_KYTY)
+ 		m_renderer.NoteFlip();
++		(void)CurrentBuffer().Handle();
++		GetScheduler().CardTimeNextFrame(m_renderer.FlipNumber());
+ #endif
+ 		auto  request = Sync::PrepareVideoOutFlip(command, handle, index, flip_mode, flip_arg);
+ #if defined(ANYPS5_KYTY)
+@@ -6271,6 +6287,8 @@ void CommandProcessor::PrepareCpuFlip(uint64_t request_id) {
+ 
+ #if defined(ANYPS5_KYTY)
+ 		m_renderer.NoteFlip();
++		(void)CurrentBuffer().Handle();
++		GetScheduler().CardTimeNextFrame(m_renderer.FlipNumber());
+ #endif
+ 		m_renderer.GetVideoOut().PrepareFlip(request_id, CurrentBuffer());
+ #if defined(ANYPS5_KYTY)
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/cardTime.h b/source/core/kyty/graphics/host_gpu/renderer/cardTime.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..c7ab96ead0b688d2b89dfabfea4ef0cd35d24804
+--- /dev/null
++++ b/source/core/kyty/graphics/host_gpu/renderer/cardTime.h
+@@ -0,0 +1,287 @@
++#ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_CARDTIME_H_
++#define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_CARDTIME_H_
++
++// How long the graphics card worked on a frame, for the game.
++//
++// The game has the time written down at both ends of every list of commands (RELEASE_MEM with the clock).  It adds up
++// how long the lists took, leaves out the gaps between them, and its dynamic resolution goes by the sum.  The renderer
++// used to answer with the processor's clock when it recorded the packet.  So the game saw how long the recording
++// takes: too little where the card is the limit, and too much where the recording is.
++//
++// Now the renderer measures the card itself: the time in which it had a command buffer, from one flip to the next.
++// The game reads a time as soon as the frame is signalled, so it cannot wait for the card.  It gets the time of the
++// newest finished frame, spread over the frame that is being recorded by the number of commands.  Between two lists
++// there are none, so the gaps stay empty.
++//
++// The time that the card did not work goes into the gaps: at the beginning of a list the answer comes up to the
++// processor's clock again, less a little more than the card is behind.  So the two clocks do not drift apart, and no
++// answer lies in the future.  Every answer is later than the one before: the game waits for a time by looking for
++// another value than the one that was there before, and it would wait for ever if both were the same.
++//
++// What the renderer itself has the card do to show the finished picture is not in it.
++// KYTY_CARD_TIME=0 answers with the processor's clock.
++
++#include "graphics/host_gpu/graphicContext.h"
++#include "graphics/host_gpu/vulkanCommon.h"
++
++#include <algorithm>
++#include <array>
++#include <atomic>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <deque>
++#include <vector>
++
++namespace Libs::Graphics {
++
++class CardTime {
++public:
++	static bool Enabled() noexcept {
++		static const bool enabled = [] {
++			const char* value = std::getenv("KYTY_CARD_TIME");
++			return value == nullptr || value[0] != '0';
++		}();
++		return enabled;
++	}
++	static CardTime& Instance() noexcept {
++		static CardTime instance;
++		return instance;
++	}
++
++	// Execution thread.  The answer to a packet that asks for the time, in ticks of the card's clock.  `now` is the
++	// processor's clock in the same ticks, `commands` counts everything recorded so far.  The lists of the compute
++	// queue run in the same Vulkan queue here.  Their work counts for the frame, but not as time of their own.
++	uint64_t Answer(uint64_t address, bool compute, uint64_t commands, uint64_t now) {
++		const uint64_t since = commands - m_commands;
++		m_commands           = commands;
++		if (!compute || !m_compute) {
++			m_done += since;
++		}
++		m_compute = compute;
++		if (m_first == 0) {
++			m_first = now;
++		}
++		m_latest = now;
++		if (m_card == 0 || m_last == 0) {
++			// Nothing is measured yet.  The game compares the two clocks when it starts.
++			m_last  = std::max(m_last + 1, now);
++			m_begin = m_list = m_last;
++			return m_last;
++		}
++		if (!compute && (address & 0xffffu) == FirstOfList) {
++			const uint64_t behind = std::max(Behind, 2 * m_card);
++			if (now > behind && now - behind > m_last) {
++				m_begin += now - behind - m_last;
++				m_last = now - behind;
++			}
++		}
++		m_last = std::max(m_last + 1, std::min(Place(), now));
++		if (!compute) {
++			if ((address & 0xffffu) != FirstOfList) {
++				m_sum_told += m_last - m_list; // what the game adds up: the lists, without the gaps between them
++			}
++			m_list = m_last;
++		}
++		return m_last;
++	}
++
++	// Execution thread, at a flip: `frame` is recorded.
++	void NextFrame(uint64_t frame, uint64_t commands) {
++		m_done += commands - m_commands;
++		m_commands = commands;
++		// The list with the flip goes on in the next frame.  After a very long frame its time would end in the future, and until
++		// the processor's clock had come that far, every answer would be that clock.
++		m_begin = std::max(m_last, std::min(Place(), m_latest));
++		Report();
++		m_counts[frame % m_counts.size()] = m_done;
++		// The time and the number of commands have to be of the same frame.
++		const uint64_t newest   = m_newest.load(std::memory_order_relaxed);
++		const uint64_t measured = newest >> TimeBits;
++		m_card                  = newest & MaxTime;
++		m_usual   = ((frame - measured) & (~uint64_t {0} >> TimeBits)) < m_counts.size() ? m_counts[measured % m_counts.size()] : m_done;
++		m_done    = 0;
++		m_first   = 0;
++		m_compute = false;
++	}
++
++	// Recording thread.  The card has finished this frame after `worked` ticks of work in all.
++	void Finished(uint64_t frame, uint64_t worked) {
++		if (frame == m_finished_frame + 1 && worked > m_finished_worked) {
++			m_newest.store(frame << TimeBits | std::min(worked - m_finished_worked, MaxTime), std::memory_order_relaxed);
++		}
++		m_finished_frame  = frame;
++		m_finished_worked = worked;
++	}
++
++private:
++	static constexpr uint32_t TimeBits    = 40; // the frame's number is in the bits above
++	static constexpr uint64_t MaxTime     = (uint64_t {1} << TimeBits) - 1;
++	static constexpr uint64_t FirstOfList = 0xffc0;    // every list has a block of 64 KiB for its times, filled from the end
++	static constexpr uint64_t Behind      = 3'000'000; // 30 ms
++
++	[[nodiscard]] double Share() const noexcept {
++		return m_usual != 0 ? std::min(static_cast<double>(m_done) / static_cast<double>(m_usual), 1.25) : 0.0;
++	}
++
++	[[nodiscard]] uint64_t Place() const noexcept {
++		return m_begin + static_cast<uint64_t>(Share() * static_cast<double>(m_card));
++	}
++
++	// One line a minute.  KYTY_CARD_TIME_LOG=1: one line every 300 frames.
++	void Report() {
++		static const uint32_t period = std::getenv("KYTY_CARD_TIME_LOG") != nullptr ? 300 : 3600;
++		m_sum_card += m_card;
++		m_sum_recording += m_first != 0 ? m_latest - m_first : 0;
++		if (++m_frames < period) {
++			return;
++		}
++		const double per = 1e-5 / static_cast<double>(m_frames);
++		std::fprintf(stderr,
++		             "[card-time] %u frames: the card worked %.2f ms a frame, the game was told %.2f ms; from the first to "
++		             "the last time packet the recording took %.2f ms\n",
++		             m_frames, static_cast<double>(m_sum_card) * per, static_cast<double>(m_sum_told) * per,
++		             static_cast<double>(m_sum_recording) * per);
++		m_frames   = 0;
++		m_sum_card = m_sum_told = m_sum_recording = 0;
++	}
++
++	// Execution thread.
++	uint64_t m_commands = 0;     // recorded up to the packet before
++	uint64_t m_done     = 0;     // recorded in this frame
++	uint64_t m_usual    = 0;     // recorded in the frame that m_card is the time of
++	uint64_t m_begin    = 0;     // the end of the frame before, plus the gaps since then
++	uint64_t m_last     = 0;     // the last answer
++	uint64_t m_list     = 0;     // the last answer that was not one of the compute queue
++	uint64_t m_card     = 0;     // the card's time for this frame; 0: nothing measured yet
++	bool     m_compute  = false; // the packet before was one of the compute queue
++	uint64_t m_first    = 0;     // the processor's clock at the first and the last packet of the frame
++	uint64_t m_latest   = 0;
++	uint32_t m_frames   = 0;
++	uint64_t m_sum_card = 0, m_sum_told = 0, m_sum_recording = 0;
++	std::array<uint64_t, 64> m_counts {}; // commands of the last frames
++
++	std::atomic<uint64_t> m_newest {0}; // the newest finished frame and the card's time for it
++
++	// Recording thread.
++	uint64_t m_finished_frame  = 0;
++	uint64_t m_finished_worked = 0;
++};
++
++// Recording thread: timestamps at the top and at the bottom of every command buffer, and at the end of a frame.
++class CardTimeline {
++public:
++	static constexpr uint32_t None = UINT32_MAX;
++
++	void Begin(GraphicContext& graphics, vk::CommandBuffer buffer) {
++		m_open = None;
++		if (m_failed) {
++			return;
++		}
++		if (m_pool == nullptr) {
++			m_device = graphics.device;
++			uint32_t count = 0;
++			graphics.physical_device.getQueueFamilyProperties(&count, nullptr);
++			std::vector<vk::QueueFamilyProperties> families(count);
++			graphics.physical_device.getQueueFamilyProperties(&count, families.data());
++			if (graphics.queue_family >= count || families[graphics.queue_family].timestampValidBits == 0) {
++				m_failed = true;
++				return;
++			}
++			vk::QueryPoolCreateInfo info {};
++			info.queryType  = vk::QueryType::eTimestamp;
++			info.queryCount = Slots * Stride;
++			if (m_device.createQueryPool(&info, nullptr, &m_pool) != vk::Result::eSuccess) {
++				m_failed = true;
++				return;
++			}
++			m_ticks = graphics.physical_device_properties.limits.timestampPeriod / 10.0; // the game's clock has 100 MHz
++			m_slots.resize(Slots);
++		}
++		auto& slot = m_slots[m_next];
++		if (slot.used) {
++			return;
++		}
++		slot   = {.used = true};
++		m_open = m_next;
++		m_next = (m_next + 1) % Slots;
++		buffer.resetQueryPool(m_pool, m_open * Stride, Stride);
++		buffer.writeTimestamp(vk::PipelineStageFlagBits::eTopOfPipe, m_pool, m_open * Stride);
++	}
++	void EndFrame(vk::CommandBuffer buffer, uint64_t frame) {
++		if (m_open == None || m_slots[m_open].frames == Frames) {
++			return;
++		}
++		auto& slot = m_slots[m_open];
++		buffer.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, m_pool, m_open * Stride + 2 + slot.frames);
++		slot.names[slot.frames++] = frame;
++	}
++	[[nodiscard]] uint32_t End(vk::CommandBuffer buffer) {
++		if (m_open != None) {
++			buffer.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, m_pool, m_open * Stride + 1);
++		}
++		const auto slot = m_open;
++		m_open          = None;
++		return slot;
++	}
++	void Submitted(uint32_t slot, uint64_t tick) {
++		if (slot != None) {
++			m_pending.push_back({slot, tick});
++		}
++	}
++	template <typename IsFree>
++	void Collect(IsFree&& is_free) {
++		while (!m_pending.empty() && is_free(m_pending.front().tick)) {
++			auto&      slot  = m_slots[m_pending.front().slot];
++			const auto first = m_pending.front().slot * Stride;
++			m_pending.pop_front();
++			slot.used = false;
++			std::array<uint64_t, Stride> stamps {};
++			if (m_device.getQueryPoolResults(m_pool, first, 2 + slot.frames, sizeof(stamps), stamps.data(), sizeof(uint64_t),
++			                                 vk::QueryResultFlagBits::e64) != vk::Result::eSuccess ||
++			    stamps[1] < stamps[0]) {
++				continue;
++			}
++			if (m_end > stamps[1]) {
++				m_end = stamps[0]; // the card's clock began anew
++			}
++			const uint64_t from = std::max(stamps[0], m_end);
++			for (uint32_t i = 0; i < slot.frames; i++) {
++				const auto at = std::clamp(stamps[2 + i], from, stamps[1]) - from;
++				CardTime::Instance().Finished(slot.names[i], static_cast<uint64_t>(static_cast<double>(m_worked + at) * m_ticks));
++			}
++			m_worked += stamps[1] - from;
++			m_end = stamps[1];
++		}
++	}
++
++private:
++	static constexpr uint32_t Slots  = 1024;
++	static constexpr uint32_t Frames = 2;
++	static constexpr uint32_t Stride = Frames + 2;
++
++	struct Slot {
++		bool                         used   = false;
++		uint32_t                     frames = 0;
++		std::array<uint64_t, Frames> names {};
++	};
++	struct Pending {
++		uint32_t slot = 0;
++		uint64_t tick = 0;
++	};
++
++	vk::Device          m_device = nullptr;
++	vk::QueryPool       m_pool   = nullptr;
++	bool                m_failed = false;
++	double              m_ticks  = 0.1; // of the game's clock in one of the card's timestamps
++	uint32_t            m_next   = 0;
++	uint32_t            m_open   = None;
++	std::vector<Slot>   m_slots;
++	std::deque<Pending> m_pending;
++	uint64_t            m_worked = 0; // timestamps in which the card had a command buffer
++	uint64_t            m_end    = 0;
++};
++
++}
++
++#endif
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/commandRecorder.h b/source/core/kyty/graphics/host_gpu/renderer/commandRecorder.h
+index 836aae7db177a11aa754741ab38cd1433cada8b6..86f8951bc05bcbb65f07c8607c98df361e233876 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/commandRecorder.h
++++ b/source/core/kyty/graphics/host_gpu/renderer/commandRecorder.h
+@@ -101,6 +101,12 @@ public:
+ 		::new (const_cast<void*>(record->Payload())) Callable(std::forward<F>(function));
+ 		m_commands++;
+ 	}
++	// Runs like a command but does not count as one: a flush with nothing else before it is still an empty one.
++	template <typename F>
++	void RecordNote(F&& function) {
++		Record(std::forward<F>(function));
++		m_commands--;
++	}
+ 
+ 	template <typename T>
+ 	[[nodiscard]] T* RecordSpecial(RecordKind kind) {
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/commandScheduler.cpp b/source/core/kyty/graphics/host_gpu/renderer/commandScheduler.cpp
+index 89857d140b192ee5d08b8fab322681e34e8a7d25..891483f8d857ae3893f7921a03e604da7256e11b 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/commandScheduler.cpp
++++ b/source/core/kyty/graphics/host_gpu/renderer/commandScheduler.cpp
+@@ -1,4 +1,5 @@
+ #include "common/frameCensus.h"
++#include "graphics/host_gpu/renderer/cardTime.h"
+ #include "graphics/host_gpu/renderer/protectionLane.h"
+ #include "graphics/host_gpu/renderer/commandScheduler.h"
+ 
+@@ -139,6 +140,9 @@ struct GpuBusyCensus {
+ 	}
+ };
+ thread_local GpuBusyCensus t_gpu_busy;
++#if defined(ANYPS5_KYTY)
++thread_local CardTimeline t_card_timeline;
++#endif
+ 
+ // KYTY_BATCH_SUBMITS=n: while the GPU already has KYTY_BATCH_DEPTH (default 2) submissions with work in flight,
+ // the recorder holds finished command buffers (up to n) and hands them over in one VkSubmitInfo when the older
+@@ -460,6 +464,20 @@ void CommandScheduler::Begin(const HW::Context& registers, const HW::UserConfig&
+ 	BeginNext();
+ }
+ 
++#if defined(ANYPS5_KYTY)
++uint64_t CommandScheduler::CardTimeAnswer(uint64_t address, bool compute, uint64_t now) {
++	return CardTime::Instance().Answer(address, compute, m_stream.CommandCount(), now);
++}
++
++void CommandScheduler::CardTimeNextFrame(uint64_t frame) {
++	if (!CardTime::Enabled() || !m_deferred) {
++		return;
++	}
++	CardTime::Instance().NextFrame(frame, m_stream.CommandCount());
++	m_stream.RecordNote([frame](vk::CommandBuffer command) { t_card_timeline.EndFrame(command, frame); });
++}
++#endif
++
+ bool CommandScheduler::WouldSkipEmptyFlush() const noexcept {
+ 	return m_deferred && SkipEmptyFlushEnabled() && !m_command.IsInvalid() && !m_command.IsRendering() &&
+ 	       !m_command.HasPendingShaderWrites() && m_stream.CommandCount() == m_last_submit_commands &&
+@@ -1205,6 +1223,9 @@ void CommandScheduler::RecordingThread() {
+ 			begin_info.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit;
+ 			EXIT_NOT_IMPLEMENTED(buffer.begin(&begin_info) != vk::Result::eSuccess);
+ 			if (GpuBusyCensus::Enabled()) t_gpu_busy.Begin(m_graphics, buffer);
++#if defined(ANYPS5_KYTY)
++			if (CardTime::Enabled()) t_card_timeline.Begin(m_graphics, buffer);
++#endif
+ 		}
+ 		return buffer;
+ 	};
+@@ -1386,6 +1407,9 @@ CommandScheduler::HeldSubmit CommandScheduler::FinishRecorded(vk::CommandBuffer&
+ 	HeldSubmit held {buffer, buffer_index, recorded, UINT32_MAX};
+ 	if (buffer != nullptr) {
+ 		if (GpuBusyCensus::Enabled()) held.busy_slot = t_gpu_busy.End(buffer);
++#if defined(ANYPS5_KYTY)
++		if (CardTime::Enabled()) held.card_slot = t_card_timeline.End(buffer);
++#endif
+ 		EXIT_NOT_IMPLEMENTED(buffer.end() != vk::Result::eSuccess);
+ 	}
+ 	Common::FrameCensus::Trace(22, static_cast<uint32_t>(recorded.tick));
+@@ -1458,6 +1482,14 @@ void CommandScheduler::SubmitHeld(std::vector<HeldSubmit>& held, size_t count) {
+ 		    },
+ 		    m_context.GetGpu().GetFrameNum());
+ 	}
++#if defined(ANYPS5_KYTY)
++	if (CardTime::Enabled()) {
++		for (size_t i = 0; i < count; i++) {
++			if (held[i].buffer != nullptr) t_card_timeline.Submitted(held[i].card_slot, held[i].recorded.tick);
++		}
++		t_card_timeline.Collect([this](uint64_t tick) { return m_master.IsFree(tick); });
++	}
++#endif
+ 	for (size_t i = 0; i < count; i++) {
+ 		if (held[i].buffer != nullptr) m_command_pool.Retire(held[i].buffer_index, held[i].recorded.tick);
+ 	}
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/commandScheduler.h b/source/core/kyty/graphics/host_gpu/renderer/commandScheduler.h
+index 728fb56fb85679bee5ad21c658b044fc67a80a0d..cbe204e31ed202e844bee8a4029052538e5a4640 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/commandScheduler.h
++++ b/source/core/kyty/graphics/host_gpu/renderer/commandScheduler.h
+@@ -46,6 +46,11 @@ public:
+ 	void                      DrainPriorityOperations();
+ 	[[nodiscard]] bool HasPendingGuestOperations(uint64_t address, uint64_t size);
+ 	void               WaitPriorityOperations(uint64_t tick);
++#if defined(ANYPS5_KYTY)
++	// Execution thread: the time for the game, and the end of a frame on the card's own timeline (cardTime.h).
++	[[nodiscard]] uint64_t CardTimeAnswer(uint64_t address, bool compute, uint64_t now);
++	void                   CardTimeNextFrame(uint64_t frame);
++#endif
+ 	void DeferOperation(Common::UniqueFunction<void>&& operation, uint64_t address = 0,
+ 	                    uint64_t size = UINT64_MAX);
+ 	void DeferPriorityOperation(Common::UniqueFunction<void>&& operation, uint64_t address = 0,
+@@ -164,6 +169,7 @@ private:
+ 		size_t            buffer_index = 0;
+ 		RecordedSubmit    recorded;
+ 		uint32_t          busy_slot = UINT32_MAX;
++		uint32_t          card_slot = UINT32_MAX;
+ 	};
+ 
+ 	void BeginNext();

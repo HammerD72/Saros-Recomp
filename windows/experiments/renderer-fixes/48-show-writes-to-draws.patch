@@ -1,0 +1,129 @@
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/pipeline/descriptors.cpp b/source/core/kyty/graphics/host_gpu/renderer/pipeline/descriptors.cpp
+index 9a6859d08d8a493cdd4e974fac5b6dc8393095c5..ff99f4f34d9fbcb3f0ff18d33068c6cb8ef313f2 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/pipeline/descriptors.cpp
++++ b/source/core/kyty/graphics/host_gpu/renderer/pipeline/descriptors.cpp
+@@ -1869,7 +1869,13 @@ void RenderExecutor::FlushDeferredDispatchBarrier() {
+ 	scheduler.EndRendering();
+ 	InvalidateRenderTargetMemo();
+ 	auto handle        = scheduler.Current().Handle();
+-	if (std::exchange(m_deferred_barrier_has_writes, false)) {
++	// KYTY_KEEP_WRITES_VISIBLE=0: forgets them after a barrier between two dispatches, as before, to compare.
++	static const bool keep_visible = [] {
++		const char* value = std::getenv("KYTY_KEEP_WRITES_VISIBLE");
++		return value == nullptr || value[0] != '0';
++	}();
++	const bool unseen = std::exchange(m_unseen_dispatch_writes, false) && keep_visible;
++	if (std::exchange(m_deferred_barrier_has_writes, false) || unseen) {
+ 		ShaderAccessBarrier(handle, vk::PipelineStageFlagBits::eComputeShader);
+ 	} else {
+ 		ShaderExecutionBarrier(handle, vk::PipelineStageFlagBits::eComputeShader,
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/render.h b/source/core/kyty/graphics/host_gpu/renderer/render.h
+index 90f61d20d1d4f0a8588d015195648369ba93a26f..5c930c6a6fcf6e913688c77a7bdc2b50d19d36d0 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/render.h
++++ b/source/core/kyty/graphics/host_gpu/renderer/render.h
+@@ -751,6 +751,9 @@ private:
+ 	uint32_t                                           m_guest_queue             = 0;
+ 	bool                                               m_deferred_barrier            = false;
+ 	bool                                               m_deferred_barrier_has_writes = false;
++	// A barrier between two dispatches shows what the first one wrote to compute shaders only. This stays set until a
++	// barrier shows it to draws, copies and indirect arguments as well.
++	bool                                               m_unseen_dispatch_writes      = false;
+ 	uint32_t                                           m_deferred_barrier_queue      = 0;
+ 	bool                                               m_dispatch_chained            = false;
+ 	bool                                               m_dispatch_needs_sync         = false;
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/renderCompute.cpp b/source/core/kyty/graphics/host_gpu/renderer/renderCompute.cpp
+index 08f8ee2dc2fce9cb2bd23894c5ea10b7a427fb90..2f2f69676d99974c8d15d9298be697819b7228c4 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/renderCompute.cpp
++++ b/source/core/kyty/graphics/host_gpu/renderer/renderCompute.cpp
+@@ -1678,6 +1678,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
+ 		m_deferred_barrier_has_writes = (chained || needs_sync)
+ 		                                    ? (m_deferred_barrier_has_writes || has_storage_writes)
+ 		                                    : has_storage_writes;
++		m_unseen_dispatch_writes |= has_storage_writes;
+ 		m_deferred_barrier_queue      = m_guest_queue;
+ 		ResetBindings();
+ 		if (program.shader_hash == TableSource::Producer && !guarded && rt_pass == 0)
+@@ -1857,8 +1858,8 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
+ 		m_context.GetImageHeap().Rebind(*this);
+ 	}
+ 	RebindImages(bindings);
+-	(void)PrepareIndirectWriteTargets(m_context, bindings);
+-	constexpr uint64_t ArgsSize = 3 * sizeof(uint32_t);
++	const bool         indirect_writes = PrepareIndirectWriteTargets(m_context, bindings);
++	constexpr uint64_t ArgsSize        = 3 * sizeof(uint32_t);
+ 	if (program.bindings.descriptor_counts[static_cast<size_t>(
+ 	        ShaderRecompiler::IR::DescriptorBindingKind::SharedMemory)] != 0) {
+ 		m_context.GetBufferCache().ReadMemory(args_addr, ArgsSize);
+@@ -1959,12 +1960,7 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
+ 	m_context.GetCommandScheduler().GetMasterSemaphore().NoteWork(m_context.GetCommandScheduler().CurrentTick(),
+ 	                                                              program.shader_hash);
+ #endif
+-	const bool has_storage_writes = bindings.shared_memory.buffer != nullptr ||
+-	    HasShaderBufferWrites(input_info.stage) || self_sized_writes ||
+-	    std::any_of(program.info.images.begin(), program.info.images.end(), [](const auto& image) {
+-		    return (image.written || image.atomic) && image.resource_class ==
+-		                                ShaderRecompiler::IR::ImageResourceClass::Storage;
+-	    });
++	const bool has_storage_writes = HasStorageWrites(input_info, bindings, indirect_writes || self_sized_writes);
+ 	if (has_storage_writes && (!lean_barriers || guarded)) {
+ 		ShaderWriteHazardBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
+ 		m_non_compute_since_write_barrier = false;
+@@ -2007,6 +2003,7 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
+ 		m_cb_unsynced_writes.opaque   = has_storage_writes;
+ 		m_deferred_barrier            = true;
+ 		m_deferred_barrier_has_writes = has_storage_writes;
++		m_unseen_dispatch_writes |= has_storage_writes;
+ 		m_deferred_barrier_queue      = m_guest_queue;
+ 	} else {
+ 		ClearComputeHazardState();
+@@ -2228,6 +2225,7 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
+ 		m_deferred_barrier_has_writes = (chained || needs_sync)
+ 		                                    ? (m_deferred_barrier_has_writes || has_storage_writes)
+ 		                                    : has_storage_writes;
++		m_unseen_dispatch_writes |= has_storage_writes;
+ 		m_deferred_barrier_queue      = m_guest_queue;
+ 		ResetBindings();
+ 	};
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/sortChain.cpp b/source/core/kyty/graphics/host_gpu/renderer/sortChain.cpp
+index 458f8b43adb12ad74ccc3dcb49f0af28c88a70e7..4b577a978cb6db30f5728cc4fb8c7b24b7e3dec9 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/sortChain.cpp
++++ b/source/core/kyty/graphics/host_gpu/renderer/sortChain.cpp
+@@ -332,6 +332,7 @@ bool RenderExecutor::SortChainDispatch(CommandBuffer& buffer, SortChainPlan& pla
+ 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
+ 	m_deferred_barrier            = true;
+ 	m_deferred_barrier_has_writes = true;
++	m_unseen_dispatch_writes      = true;
+ 	m_deferred_barrier_queue      = m_guest_queue;
+ 	m_cb_unsynced_reads.opaque    = true;
+ 	m_cb_unsynced_writes.opaque   = true;
+@@ -394,6 +395,7 @@ void RenderExecutor::SortChainCompare(CommandBuffer& buffer) {
+ 	vk_buffer.dispatch(plan.lists, 1, 1);
+ 	m_deferred_barrier            = true;
+ 	m_deferred_barrier_has_writes = true;
++	m_unseen_dispatch_writes      = true;
+ 	m_deferred_barrier_queue      = m_guest_queue;
+ 	m_cb_unsynced_reads.opaque    = true;
+ 	m_cb_unsynced_writes.opaque   = true;
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/tableXpr.inc b/source/core/kyty/graphics/host_gpu/renderer/tableXpr.inc
+index e8e8e16292ce2808c52b8abf7223e82144512b6a..4df9f2e295c3945547795f6eee533c8245f6814d 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/tableXpr.inc
++++ b/source/core/kyty/graphics/host_gpu/renderer/tableXpr.inc
+@@ -3219,6 +3219,10 @@ bool RenderExecutor::TableDispatch(CommandBuffer& buffer, uint32_t groups_x, uin
+ 		if (indirect_args != 0) {
+ 			hazard_ptr->PushAligned(false, indirect_args, sizeof(vk::DispatchIndirectCommand));
+ 		}
++	} else if (program.has_address_writes || std::ranges::any_of(program.info.images, [](const auto& image) {
++		           return image.written || image.atomic;
++	           })) {
++		storage_writes = true;
+ 	}
+ #if defined(ANYPS5_KYTY)
+ 	m_context.GetCommandScheduler().GetMasterSemaphore().NoteWork(m_context.GetCommandScheduler().CurrentTick(),
+@@ -3361,6 +3365,7 @@ bool RenderExecutor::TableDispatch(CommandBuffer& buffer, uint32_t groups_x, uin
+ 	m_deferred_barrier_has_writes = (chained || needs_sync)
+ 	                                    ? (m_deferred_barrier_has_writes || storage_writes)
+ 	                                    : storage_writes;
++	m_unseen_dispatch_writes |= storage_writes;
+ 	m_deferred_barrier_queue      = m_guest_queue;
+ 	LiveCounters::Add(LiveCounters::TableDispatches);
+ 	if (program.shader_hash == TableSource::Producer && !indirect_args) PrefetchInstanceCount(cs);

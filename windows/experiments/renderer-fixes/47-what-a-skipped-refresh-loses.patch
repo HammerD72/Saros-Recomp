@@ -1,0 +1,283 @@
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp b/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp
+index 873133c8d7ffa154c7ee29ea1025eb38f421a4b2..8cd015ca6d8b155253f3e02b2ecaa052ac3d19fa 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp
++++ b/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp
+@@ -1473,7 +1473,7 @@ void TextureCache::CopyImage(ImageId destination_id, ImageId source_id) {
+ 	destination.RefreshComplete();
+ 	if (source.IsBufferModified()) {
+ 		if (source.info.data == destination.info.data) {
+-			destination.MarkBufferModified(source.buffer_mod_source);
++			destination.MarkBufferModified(source.buffer_mod_source, source.buffer_mod_fits);
+ 		}
+ 		return;
+ 	}
+@@ -1731,7 +1731,7 @@ bool Publish(TextureCache& cache, Image& image) {
+ 	cache.DownloadImageIntoBuffer(image, *buffer, image.info.data.size, image.info.resources.levels);
+ 	cache.ForgetWrittenBack(image.info.data.address, image.info.data.size, false);
+ 	image.ClearGpuModified();
+-	image.MarkBufferModified(BufferModSource::Publish);
++	image.MarkBufferModified(BufferModSource::Publish, true);
+ 	return true;
+ }
+ 
+@@ -1746,7 +1746,7 @@ void Resolve(TextureCache& cache, ImageId cached_id, ImageId merged_id) {
+ 			return;
+ 		}
+ 		if (merged) {
+-			merged->MarkBufferModified(BufferModSource::Publish);
++			merged->MarkBufferModified(BufferModSource::Publish, true);
+ 		}
+ 	}
+ 	cached.binding.needs_rebind |= cached.binding.is_bound || cached.binding.is_target;
+@@ -2068,6 +2068,43 @@ void TextureCache::UploadImage(Image& image, Buffer& source, uint64_t source_off
+ 	Common::DebugCounters::Add(Common::DebugCounters::Counter::TextureUploadBytes, linear.size);
+ }
+ 
++bool TextureCache::LeavesRefreshOut(const Image& image, RefreshSite site) {
++	static const uint32_t level = [] {
++		const char* value = std::getenv("KYTY_SMART_TARGET_REFRESH");
++		if (value == nullptr || value[0] < '0' || value[0] > '9') return 0u;
++		return static_cast<uint32_t>(value[0] - '0');
++	}();
++	if (level == 0u || !image.IsBufferModified() || image.IsCpuDirty() || image.info.data.size < 1024 * 1024) {
++		return false;
++	}
++	const uint32_t rules = SmartRefreshRules();
++	if ((rules & 1u) != 0u && image.buffer_mod_prefix != 0) {
++		return false;
++	}
++	if ((rules & 2u) != 0u && site == RefreshSite::ImageHeap && static_cast<bool>(image.depth_id)) {
++		return false;
++	}
++	const bool ssbo_src = image.buffer_mod_source == BufferModSource::StorageBuffer ||
++	                      image.buffer_mod_source == BufferModSource::TableXpr;
++	const bool ins_src  = level >= 4u && image.buffer_mod_source == BufferModSource::InsertGpuDirty;
++	if (!ssbo_src && !ins_src) {
++		return false;
++	}
++	const bool target_or_meta =
++	    IsTargetImage(image) ||
++	    (site == RefreshSite::MaterializeClear &&
++	     (image.info.metadata.kind == ImageMetadataKind::Dcc ||
++	      image.info.metadata.kind == ImageMetadataKind::Cmask));
++	const bool target_site =
++	    site == RefreshSite::MaterializeClear || site == RefreshSite::ClearImage ||
++	    site == RefreshSite::ImageHeap ||
++	    (level >= 2u && (site == RefreshSite::RenderTarget || site == RefreshSite::DepthTarget));
++	const bool tiled_transient_site =
++	    level >= 3u && image.info.IsTiled() &&
++	    (site == RefreshSite::Storage || site == RefreshSite::ImageHeap || (ins_src && target_site));
++	return (ssbo_src && target_or_meta && target_site) || tiled_transient_site;
++}
++
+ void TextureCache::InitializeImage(ImageId id, RefreshSite site, const MetadataClear* pending) {
+ 	auto& image = m_slot_images[id];
+ 	TrackImage(id);
+@@ -2113,49 +2150,25 @@ void TextureCache::InitializeImage(ImageId id, RefreshSite site, const MetadataC
+ 	//   2 = level 1 + RenderTarget / DepthTarget
+ 	//   3 = level 2 + tiled StorageBuffer|TableXpr images at Storage / ImageHeap
+ 	//   4 = level 3 + tiled InsertGpuDirty images at MaterializeClear / ClearImage / ImageHeap / RenderTarget / DepthTarget / Storage
+-	static const uint32_t smart_target_refresh = [] {
+-		const char* value = std::getenv("KYTY_SMART_TARGET_REFRESH");
+-		if (value == nullptr || value[0] < '0' || value[0] > '9') return 0u;
+-		return static_cast<uint32_t>(value[0] - '0');
+-	}();
+-	if (smart_target_refresh != 0u && upload && image.IsBufferModified() && !image.IsCpuDirty() &&
+-	    image.info.data.size >= 1024 * 1024) {
+-		const bool ssbo_src = image.buffer_mod_source == BufferModSource::StorageBuffer ||
+-		                      image.buffer_mod_source == BufferModSource::TableXpr;
+-		const bool ins_src  = smart_target_refresh >= 4u &&
+-		                      image.buffer_mod_source == BufferModSource::InsertGpuDirty;
+-		if (ssbo_src || ins_src) {
+-			const bool target_or_meta =
+-			    IsTargetImage(image) ||
+-			    (site == RefreshSite::MaterializeClear &&
+-			     (image.info.metadata.kind == ImageMetadataKind::Dcc ||
+-			      image.info.metadata.kind == ImageMetadataKind::Cmask));
+-			const bool target_site =
+-			    site == RefreshSite::MaterializeClear || site == RefreshSite::ClearImage ||
+-			    site == RefreshSite::ImageHeap ||
+-			    (smart_target_refresh >= 2u &&
+-			     (site == RefreshSite::RenderTarget || site == RefreshSite::DepthTarget));
+-			const bool tiled_transient_site =
+-			    smart_target_refresh >= 3u && image.info.IsTiled() &&
+-			    (site == RefreshSite::Storage || site == RefreshSite::ImageHeap ||
+-			     (ins_src && target_site));
+-			if ((ssbo_src && target_or_meta && target_site) || tiled_transient_site) {
+-				// The image was not brought up to date with the buffer bytes, so what it holds is older than
+-				// the buffer.  Until the GPU writes the image again it must not count as a source for guest
+-				// memory or for a buffer over the same range (SafeToDownload), or the stale texels would
+-				// replace newer buffer data.  KYTY_SMART_REFRESH_KEEP_GPU_MARK=1 restores the old behaviour.
+-				static const bool keep_gpu_mark = [] {
+-					const char* value = std::getenv("KYTY_SMART_REFRESH_KEEP_GPU_MARK");
+-					return value != nullptr && value[0] == '1';
+-				}();
+-				if (!keep_gpu_mark) {
+-					image.ClearGpuModified();
+-				}
+-				image.ClearBufferModified();
+-				image.RefreshComplete();
+-				return;
+-			}
++	if (upload && LeavesRefreshOut(image, site)) {
++		// The image was not brought up to date with the buffer bytes, so what it holds is older than
++		// the buffer.  Until the GPU writes the image again it must not count as a source for guest
++		// memory or for a buffer over the same range (SafeToDownload), or the stale texels would
++		// replace newer buffer data.  KYTY_SMART_REFRESH_KEEP_GPU_MARK=1 restores the old behaviour.
++		static const bool keep_gpu_mark = [] {
++			const char* value = std::getenv("KYTY_SMART_REFRESH_KEEP_GPU_MARK");
++			return value != nullptr && value[0] == '1';
++		}();
++		if (!keep_gpu_mark) {
++			image.ClearGpuModified();
++		}
++		if (site == RefreshSite::ImageHeap && (SmartRefreshRules() & 8u) != 0u) {
++			image.buffer_mod_passed_over = true;
++			return;
+ 		}
++		image.ClearBufferModified();
++		image.RefreshComplete();
++		return;
+ 	}
+ 	if (skip_target_refresh && upload && image.IsBufferModified() && !image.IsCpuDirty() && IsTargetImage(image) &&
+ 	    image.info.data.size >= 1024 * 1024) {
+@@ -5203,6 +5216,15 @@ bool TextureCache::EndsInsideImage(uint64_t address, uint64_t size) {
+ 	return inside;
+ }
+ 
++// A table of textures only follows the depth image, and brings the stencil plane up to date with it.
++void TextureCache::NotePlaneChanged(const Image& image) {
++	if (image.depth_id && (SmartRefreshRules() & 2u) != 0u) {
++		if (const auto* depth = m_slot_images.try_get(image.depth_id)) {
++			depth->HeapChanged();
++		}
++	}
++}
++
+ void TextureCache::InvalidateMemoryFromGPU(uint64_t address, uint64_t size, BufferModSource source) {
+ 	LeaveToNewerWrite(address, size, source);
+ 	std::scoped_lock lock {m_lock};
+@@ -5235,7 +5257,8 @@ void TextureCache::InvalidateMemoryFromGPU(uint64_t address, uint64_t size, Buff
+ 			return;
+ 		}
+ 		image.ClearGpuModified();
+-		image.MarkBufferModified(source);
++		image.MarkBufferModified(source, address + size == image.info.data.End());
++		NotePlaneChanged(image);
+ 	});
+ }
+ 
+@@ -5436,6 +5459,7 @@ bool TextureCache::InvalidateLocked(uint64_t address, uint64_t size) {
+ 			}
+ 			owner.MarkCpuDirty();
+ 			UntrackImage(id);
++			NotePlaneChanged(owner);
+ 			continue;
+ 		}
+ 		const auto image_begin = owner.info.data.address;
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.h b/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.h
+index 01c622998d7bafeac17675aa604a818b2281bcb7..68ef2221093d25b2ae47b79fece55b7cc6b01888 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.h
++++ b/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.h
+@@ -86,6 +86,8 @@ public:
+ 		Count
+ 	};
+ 	void                        UpdateImage(ImageId id, RefreshSite site = RefreshSite::Other);
++	// Whether bringing this image up to date from its memory can be left out here (KYTY_SMART_TARGET_REFRESH).
++	[[nodiscard]] static bool   LeavesRefreshOut(const Image& image, RefreshSite site);
+ 	[[nodiscard]] ImageId       FindImageFromRange(uint64_t address, uint64_t size,
+ 	                                               bool ensure_valid = true);
+ 	[[nodiscard]] vk::ImageView FindTexture(ImageId id, const ImageDesc& desc);
+@@ -453,6 +455,7 @@ private:
+ 	                                                ImageId cached);
+ 	[[nodiscard]] ImageId       ExpandImage(const ImageInfo& info, ImageId source);
+ 	void                        RefreshImage(ImageId id, RefreshSite site = RefreshSite::Other);
++	void                        NotePlaneChanged(const Image& image);
+ 	void                        MaterializeColorClear(ImageId id, const ImageDesc& desc,
+ 	                                                uint32_t metadata_base_layer);
+ 	struct MetadataClear {
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/image/image.h b/source/core/kyty/graphics/host_gpu/renderer/image/image.h
+index 108aebe796c021aab71c3a6f44c32c0412e1e358..8ed704de318b8843cebf452de4a91643432d3b9d 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/image/image.h
++++ b/source/core/kyty/graphics/host_gpu/renderer/image/image.h
+@@ -42,6 +42,19 @@ enum class BufferModSource : uint8_t {
+ 	TableXpr,
+ };
+ 
++// What KYTY_SMART_TARGET_REFRESH must not leave out, or the game loses what it wrote. KYTY_SMART_REFRESH_RULES is the sum of
++//  1  a small write at the start of an image goes into it, because the image holds everything else
++//  2  a stencil plane is brought up to date for a table of textures, because shaders do fill such planes
++//  4  a copy or a fill that ends where the image does stays the reason when a shader gets the memory as a buffer after it
++//  8  an image in a table of textures stays marked as out of date, for a later use that needs it
++inline uint32_t SmartRefreshRules() {
++	static const uint32_t rules = [] {
++		const char* value = std::getenv("KYTY_SMART_REFRESH_RULES");
++		return value != nullptr && value[0] != '\0' ? static_cast<uint32_t>(std::strtoul(value, nullptr, 10)) : 15u;
++	}();
++	return rules;
++}
++
+ // Whether an image is known by its serial, not by its slot alone. KYTY_IMAGE_SERIALS=0 looks at the slot only, to compare.
+ inline bool KnowsImagesBySerial() {
+ 	static const bool on = [] {
+@@ -236,19 +249,35 @@ public:
+ 	}
+ 
+ 	[[nodiscard]] bool IsBufferModified() const noexcept { return m_buffer_modified; }
+-	void               MarkBufferModified(BufferModSource src = BufferModSource::None) noexcept {
++	// fits: the write ends where the image does, so it was meant for it.
++	void               MarkBufferModified(BufferModSource src = BufferModSource::None, bool fits = false) noexcept {
+ 		s_cpu_dirty_epoch.fetch_add(1, std::memory_order_relaxed);
++		ForgetPassedOver();
++		const bool copied     = m_buffer_modified && buffer_mod_prefix == 0 && buffer_mod_fits && (SmartRefreshRules() & 4u) != 0u &&
++		                    (buffer_mod_source == BufferModSource::Publish || buffer_mod_source == BufferModSource::FillBuffer ||
++		                     buffer_mod_source == BufferModSource::CopyBuffer) &&
++		                    (src == BufferModSource::StorageBuffer || src == BufferModSource::TableXpr);
+ 		m_buffer_modified     = true;
+ 		buffer_mod_prefix     = 0;
+ 		buffer_mod_prefix_gpu = false;
+-		if (src != BufferModSource::None) {
++		if (src != BufferModSource::None && !copied) {
+ 			buffer_mod_source = src;
++			buffer_mod_fits   = fits;
+ 		}
+ 		HeapChanged();
+ 	}
++	// A mark that a table of textures has passed over is only there for a direct use of the image. For the next write the image
++	// counts as if it had none.
++	void ForgetPassedOver() noexcept {
++		if (buffer_mod_passed_over) {
++			buffer_mod_passed_over = false;
++			m_buffer_modified      = false;
++		}
++	}
+ 	// A GPU buffer write changed only the first `end` bytes of the image (inside its first tile); `had_gpu`: the
+ 	// image held texels newer than guest memory before that write. A whole-image mark already set stays whole.
+ 	void MarkBufferModifiedPrefix(BufferModSource src, uint64_t end, bool had_gpu) noexcept {
++		ForgetPassedOver();
+ 		const bool     whole  = m_buffer_modified && buffer_mod_prefix == 0;
+ 		const uint64_t prefix = m_buffer_modified ? std::max(buffer_mod_prefix, end) : end;
+ 		const bool     gpu    = m_buffer_modified ? buffer_mod_prefix_gpu : had_gpu;
+@@ -259,9 +288,10 @@ public:
+ 		}
+ 	}
+ 	void ClearBufferModified() noexcept {
+-		buffer_mod_source     = BufferModSource::None;
+-		buffer_mod_prefix     = 0;
+-		buffer_mod_prefix_gpu = false;
++		buffer_mod_source      = BufferModSource::None;
++		buffer_mod_prefix      = 0;
++		buffer_mod_prefix_gpu  = false;
++		buffer_mod_passed_over = false;
+ 		if (m_buffer_modified) {
+ 			m_buffer_modified = false;
+ 			StateChanged();
+@@ -356,6 +386,8 @@ public:
+ 	std::atomic<uint32_t>* version = nullptr;
+ 	BufferModSource        buffer_mod_source = BufferModSource::None;
+ 	uint64_t               buffer_mod_prefix     = 0;      // 0: the buffer mark covers the whole image
++	bool                   buffer_mod_fits        = false; // the write that is the reason ended where the image does
++	bool                   buffer_mod_passed_over = false; // a table of textures did not need the image up to date
+ 	bool                   buffer_mod_prefix_gpu = false;  // the image was GPU-modified before the prefix write
+ 	// The parts of the image's memory that were written after the GPU last wrote the image, without the image being
+ 	// marked for that: by a buffer that does not start where the image does, or by a label. The image's own bytes are

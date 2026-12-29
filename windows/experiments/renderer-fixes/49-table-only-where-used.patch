@@ -1,0 +1,313 @@
+diff --git a/source/core/kyty/graphics/host_gpu/graphicContext.h b/source/core/kyty/graphics/host_gpu/graphicContext.h
+index 7478d36f4b07ad113d629c2a96c09eb3cb980d2f..ef418a18d4546a4d7c07c0f70e07f66fbf57efa4 100644
+--- a/source/core/kyty/graphics/host_gpu/graphicContext.h
++++ b/source/core/kyty/graphics/host_gpu/graphicContext.h
+@@ -50,6 +50,7 @@ struct GraphicContext {
+ 	bool                               surface_capabilities2_enabled         = false; // of the instance
+ 	bool                               full_screen_control_enabled           = false; // VK_EXT_full_screen_exclusive
+ 	bool                               sampler_filter_minmax_enabled         = false;
++	bool                               sparse_buffers_enabled                = false; // what has no memory reads as zero
+ 	bool                               occlusion_queries_enabled             = false;
+ 	bool                               occlusion_query_precise_enabled       = false;
+ 	bool                               indirect_draws_enabled                = false;
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.cpp b/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.cpp
+index c77f83694049e560aac14a5b4978efb187c9ef28..3acb5a64801856aea8428d915d7c4e1467b0b9ae 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.cpp
++++ b/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.cpp
+@@ -504,6 +504,7 @@ void BufferCache::ChangeRegister(BufferId id) {
+ 		for (uint64_t i = 0; i < size_pages; ++i) {
+ 			addresses.push_back(buffer.BufferDeviceAddress() + (i << CACHING_PAGEBITS));
+ 		}
++		BackTable(table_offset, size_pages * sizeof(vk::DeviceAddress));
+ 		WriteDataBuffer(m_bda_pagetable_buffer, table_offset,
+ 		                addresses.data(), addresses.size() * sizeof(vk::DeviceAddress));
+ 	} else {
+@@ -813,7 +814,7 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
+       m_fault_manager(graphics, scheduler, *this),
+       m_gds_buffer(graphics, scheduler, MemoryUsage::Stream, 0, AllFlags, GdsBufferSize),
+       m_bda_pagetable_buffer(graphics, scheduler, MemoryUsage::DeviceLocal, 0, AllFlags,
+-                             BDA_PAGETABLE_SIZE),
++                             BDA_PAGETABLE_SIZE, BufferRole::Sparse),
+       m_memory_tracker(page_manager),
+       m_staging_buffer(graphics, scheduler, MemoryUsage::Upload, 512 * MiB),
+       m_stream_buffer(graphics, scheduler, MemoryUsage::Stream, 64 * MiB),
+@@ -825,9 +826,12 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
+ 	m_gds_buffer.Flush(0, m_gds_buffer.Size());
+ 	SetVulkanObjectNameF(m_graphics.device, m_bda_pagetable_buffer.Handle(),
+ 	                     "BDA Page Table Buffer");
++	PrepareTableMemory();
+ 	m_scheduler.BeginCommand();
+ 	for (auto* buffer: {&m_bda_pagetable_buffer, m_fault_manager.GetFaultBuffer()}) {
+-		buffer->Fill(0, buffer->Size(), 0);
++		if (!buffer->IsSparse()) {
++			buffer->Fill(0, buffer->Size(), 0);
++		}
+ 	}
+ 	const auto null_id =
+ 	    m_slot_buffers.insert(m_graphics, m_scheduler, MemoryUsage::DeviceLocal, 0, AllFlags, 16);
+@@ -866,6 +870,143 @@ void BufferCache::ApplyLateMemoryLimits() {
+ 	m_critical_gc_memory = limits.critical;
+ }
+ 
++// The table has an entry for every 16 KiB of 1.5 TiB of addresses, 768 MiB in all. The game uses a few per cent of them. A shader
++// that looks up an address without a buffer finds zero there, and a part without memory reads as zero as well.
++void BufferCache::PrepareTableMemory() {
++	if (!m_bda_pagetable_buffer.IsSparse()) {
++		return;
++	}
++	auto&                  table = m_table_memory;
++	vk::MemoryRequirements needs {};
++	m_graphics.device.getBufferMemoryRequirements(m_bda_pagetable_buffer.Handle(), &needs);
++	table.block = std::max<uint64_t>(needs.alignment, 64 * 1024);
++	table.backed.resize((needs.size + table.block - 1) / table.block);
++	table.types = needs.memoryTypeBits;
++	vk::FenceCreateInfo fence {};
++	if (table.types == 0 || m_graphics.device.createFence(&fence, nullptr, &table.fence) != vk::Result::eSuccess) {
++		EXIT("BufferCache: no memory for the table of shader addresses\n");
++	}
++	BackTable(NATIVE_RT_CONTEXT_PAGE * sizeof(vk::DeviceAddress), sizeof(vk::DeviceAddress));
++}
++
++// Gives this part of the table memory. Waits for it, so that a command recorded after it can write there. The wait ends when the
++// card has done everything before it, so some of the memory beside it comes along: the next buffers are often close by.
++void BufferCache::BackTable(uint64_t offset, uint64_t size) {
++	auto& table = m_table_memory;
++	if (table.block == 0 || size == 0) {
++		return;
++	}
++	const auto from = offset / table.block, to = (offset + size - 1) / table.block;
++	if (std::all_of(table.backed.begin() + static_cast<ptrdiff_t>(from), table.backed.begin() + static_cast<ptrdiff_t>(to) + 1,
++	                [](bool backed) { return backed; })) {
++		return;
++	}
++	const auto submit = [&](const auto& hand_over) {
++		const auto check = [&](vk::Result result) {
++			if (result != vk::Result::eSuccess) {
++				m_scheduler.GetMasterSemaphore().LogFailure(result);
++				EXIT("BufferCache: the table of shader addresses gets no memory: %s\n", vk::to_string(result).c_str());
++			}
++		};
++		{
++			Common::LockGuard lock(m_graphics.queue_mutex);
++			check(hand_over());
++		}
++		check(m_graphics.device.waitForFences(1, &table.fence, VK_TRUE, UINT64_MAX));
++		check(m_graphics.device.resetFences(1, &table.fence));
++	};
++	std::vector<vk::SparseMemoryBind> binds;
++	const auto                        first = from / TableBlocksAtOnce * TableBlocksAtOnce;
++	const auto last = std::min<uint64_t>((to / TableBlocksAtOnce + 1) * TableBlocksAtOnce, table.backed.size()) - 1;
++	for (uint64_t index = first; index <= last; index++) {
++		if (table.backed[index]) {
++			continue;
++		}
++		const uint32_t place = table.used % TableBlocksPerPool;
++		if (table.used == table.pools.size() * TableBlocksPerPool) {
++			vk::MemoryAllocateFlagsInfo flags {};
++			flags.flags = vk::MemoryAllocateFlagBits::eDeviceAddress;
++			vk::MemoryAllocateInfo allocate {};
++			allocate.pNext          = &flags;
++			allocate.allocationSize = table.block * TableBlocksPerPool;
++			vk::DeviceMemory     pool   = nullptr;
++			vk::Buffer           whole  = nullptr;
++			vk::CommandPool      source = nullptr;
++			vk::BufferCreateInfo create {};
++			create.size  = allocate.allocationSize;
++			create.usage = vk::BufferUsageFlagBits::eTransferDst;
++			vk::CommandPoolCreateInfo commands {};
++			commands.queueFamilyIndex = m_graphics.queue_family;
++			auto&                  device  = m_graphics.device;
++			vk::CommandBuffer      command = nullptr;
++			vk::MemoryRequirements also {};
++			if (device.createBuffer(&create, nullptr, &whole) != vk::Result::eSuccess ||
++			    device.createCommandPool(&commands, nullptr, &source) != vk::Result::eSuccess) {
++				EXIT("BufferCache: no more memory for the table of shader addresses\n");
++			}
++			device.getBufferMemoryRequirements(whole, &also);
++			// The card's memory first. When it is full, the PC's: slower, but the game goes on.
++			const auto& known    = m_graphics.physical_device_memory_properties;
++			const auto  allocated = [&](bool on_card) {
++				using Flag = vk::MemoryPropertyFlagBits;
++				for (uint32_t type = 0; type < known.memoryTypeCount; type++) {
++					const auto properties = known.memoryTypes[type].propertyFlags;
++					if ((table.types & also.memoryTypeBits & (1u << type)) == 0 || static_cast<bool>(properties & Flag::eDeviceLocal) != on_card ||
++					    static_cast<bool>(properties & (Flag::eProtected | Flag::eLazilyAllocated | Flag::eDeviceCoherentAMD))) {
++						continue;
++					}
++					allocate.memoryTypeIndex = type;
++					if (device.allocateMemory(&allocate, nullptr, &pool) == vk::Result::eSuccess) {
++						return true;
++					}
++				}
++				return false;
++			};
++			const bool on_card = allocated(true);
++			if ((!on_card && !allocated(false)) || device.bindBufferMemory(whole, pool, 0) != vk::Result::eSuccess) {
++				EXIT("BufferCache: no more memory for the table of shader addresses\n");
++			}
++			vk::CommandBufferAllocateInfo one {};
++			one.commandPool        = source;
++			one.level              = vk::CommandBufferLevel::ePrimary;
++			one.commandBufferCount = 1;
++			vk::CommandBufferBeginInfo begin {};
++			begin.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit;
++			if (device.allocateCommandBuffers(&one, &command) != vk::Result::eSuccess ||
++			    command.begin(&begin) != vk::Result::eSuccess) {
++				EXIT("BufferCache: the table of shader addresses cannot be cleared\n");
++			}
++			command.fillBuffer(whole, 0, VK_WHOLE_SIZE, 0);
++			if (command.end() != vk::Result::eSuccess) {
++				EXIT("BufferCache: the table of shader addresses cannot be cleared\n");
++			}
++			vk::SubmitInfo info {};
++			info.commandBufferCount = 1;
++			info.pCommandBuffers    = &command;
++			submit([&] { return m_graphics.queue.submit(1, &info, table.fence); });
++			device.destroyCommandPool(source);
++			device.destroyBuffer(whole);
++			table.pools.push_back(pool);
++			std::fprintf(stderr, "[kyty-memory] table of shader addresses: %u of %zu blocks of %llu KiB in use, memory for %zu%s\n",
++			             table.used, table.backed.size(), static_cast<unsigned long long>(table.block >> 10u),
++			             table.pools.size() * TableBlocksPerPool, on_card ? "" : ", the last of it in the PC's memory");
++		}
++		binds.push_back({.resourceOffset = index * table.block, .size = table.block, .memory = table.pools.back(),
++		                 .memoryOffset = place * table.block});
++		table.backed[index] = true;
++		table.used++;
++	}
++	if (binds.empty()) {
++		return;
++	}
++	const vk::SparseBufferMemoryBindInfo buffer {
++	    .buffer = m_bda_pagetable_buffer.Handle(), .bindCount = static_cast<uint32_t>(binds.size()), .pBinds = binds.data()};
++	vk::BindSparseInfo info {};
++	info.bufferBindCount = 1;
++	info.pBufferBinds    = &buffer;
++	submit([&] { return m_graphics.queue.bindSparse(1, &info, table.fence); });
++}
++
+ BufferCache::~BufferCache() {
+ 	if (InstanceCountMirrorEnabled()) LogInstanceCountSummary(true);
+ 	WaitAllActiveReadbackTickets();
+@@ -874,6 +1015,12 @@ BufferCache::~BufferCache() {
+ 		m_graphics.device.destroySemaphore(m_instance_count.boundary);
+ 	}
+ 	m_scheduler.SetSubmitHook(nullptr, nullptr);
++	if (m_table_memory.fence) {
++		m_graphics.device.destroyFence(m_table_memory.fence);
++	}
++	for (const auto pool: m_table_memory.pools) {
++		m_graphics.device.freeMemory(pool);
++	}
+ 	if (m_scatter_pipeline) {
+ 		m_graphics.device.destroyPipeline(m_scatter_pipeline);
+ 	}
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.h b/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.h
+index f7ea929def9bc9e07aa897d19058bd4c8ddba0a1..5bed4295884171a09f571669ef2248895b10ea60 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.h
++++ b/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.h
+@@ -590,6 +590,20 @@ private:
+ 	FaultManager                                      m_fault_manager;
+ 	Buffer                                            m_gds_buffer;
+ 	Buffer                                            m_bda_pagetable_buffer;
++	// The memory behind the parts of that table that are in use, in blocks of 64 KiB (128 MiB of the game's memory).
++	struct TableMemory {
++		std::vector<vk::DeviceMemory> pools; // zeroed
++		std::vector<bool>             backed;
++		vk::Fence                     fence;
++		uint64_t                      block = 0;
++		uint32_t                      types = 0; // the memory types that will do, one bit each
++		uint32_t                      used  = 0;
++	};
++	static constexpr uint32_t TableBlocksPerPool = 256;
++	static constexpr uint64_t TableBlocksAtOnce  = 8; // 1 GiB of the game's memory
++	TableMemory m_table_memory;
++	void        PrepareTableMemory();
++	void        BackTable(uint64_t offset, uint64_t size);
+ 	Common::SlotVector<Buffer>                        m_slot_buffers;
+ 	Common::LeastRecentlyUsedCache<BufferId, uint64_t> m_lru_cache;
+ 	BufferMap                                         m_buffers;
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/cache/streamBuffer.cpp b/source/core/kyty/graphics/host_gpu/renderer/cache/streamBuffer.cpp
+index ab0cf09b687bfa00da508e80040b0f8cae90d000..622712179956bffbce1478e5f52b3239b1071a37 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/cache/streamBuffer.cpp
++++ b/source/core/kyty/graphics/host_gpu/renderer/cache/streamBuffer.cpp
+@@ -129,6 +129,27 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
+ 	}
+ 
+ 	const bool with_bda = bool(flags & vk::BufferUsageFlagBits::eShaderDeviceAddress);
++	// KYTY_SPARSE_TABLE=0: all of it has memory, as before, to compare.
++	static const bool sparse_wanted = [] {
++		const char* value = std::getenv("KYTY_SPARSE_TABLE");
++		return value == nullptr || value[0] != '0';
++	}();
++	if (role == BufferRole::Sparse && graphics.sparse_buffers_enabled && sparse_wanted) {
++		buffer_info.flags = vk::BufferCreateFlagBits::eSparseBinding | vk::BufferCreateFlagBits::eSparseResidency;
++		if (graphics.device.createBuffer(&buffer_info, nullptr, &m_buffer) == vk::Result::eSuccess) {
++			m_sparse       = true;
++			m_device_local = true;
++			if (with_bda) {
++				vk::BufferDeviceAddressInfo address_info {};
++				address_info.buffer = m_buffer;
++				m_device_address    = graphics.device.getBufferAddress(address_info);
++				EXIT_IF(m_device_address == 0);
++			}
++			return;
++		}
++		m_buffer          = nullptr;
++		buffer_info.flags = {};
++	}
+ 	VmaAllocationCreateInfo allocation_info {};
+ 	allocation_info.flags =
+ 	    VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT | AllocationFlags(usage);
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/cache/streamBuffer.h b/source/core/kyty/graphics/host_gpu/renderer/cache/streamBuffer.h
+index ee6f8b673093637a028fa5dd237ee6f06e92f9b8..c26f77033dea61aef0d34253561a31ab1ed64feb 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/cache/streamBuffer.h
++++ b/source/core/kyty/graphics/host_gpu/renderer/cache/streamBuffer.h
+@@ -39,7 +39,11 @@ inline constexpr vk::BufferUsageFlags ReadFlags =
+ inline constexpr vk::BufferUsageFlags AllFlags =
+     ReadFlags | vk::BufferUsageFlagBits::eTransferDst | vk::BufferUsageFlagBits::eStorageBuffer;
+ 
+-enum class BufferRole { Internal, RegisteredPrivate };
++enum class BufferRole {
++	Internal,
++	RegisteredPrivate,
++	Sparse, // has no memory of its own where the card can do without: the owner gives it to the parts in use
++};
+ 
+ namespace PrivateReadback {
+ inline constexpr uint64_t MaxSize = 64 * 1024;
+@@ -149,6 +153,7 @@ public:
+ 	Buffer(GraphicContext& graphics, CommandScheduler& scheduler, std::shared_ptr<HostChunk> chunk, vk::Buffer buffer,
+ 	       uint64_t cpu_address, vk::BufferUsageFlags flags, uint64_t size);
+ 	[[nodiscard]] bool IsHostMemory() const noexcept { return m_chunk != nullptr; }
++	[[nodiscard]] bool IsSparse() const noexcept { return m_sparse; }
+ 	[[nodiscard]] bool HasPrivateReadbackMapping() const noexcept { return m_private_readback; }
+ 	[[nodiscard]] std::span<const uint8_t> WaitedPrivateBytes(uint64_t first, uint64_t end);
+ 	~Buffer();
+@@ -211,6 +216,7 @@ private:
+ 	vk::DeviceAddress             m_device_address = 0;
+ 	vk::Buffer                    m_buffer     = nullptr;
+ 	VmaAllocation                 m_allocation = nullptr;
++	bool                          m_sparse     = false;
+ 	std::shared_ptr<HostChunk>    m_chunk;
+ 	uint64_t                      m_size;
+ 	bool                          m_coherent = false;
+diff --git a/source/core/kyty/graphics/presentation/window/vulkanWindow.cpp b/source/core/kyty/graphics/presentation/window/vulkanWindow.cpp
+index 0e449c55f7bfebcc99a22d8f23b410db11530c8e..5e1e0f38b1e4da8265518fab4248089205e73b29 100644
+--- a/source/core/kyty/graphics/presentation/window/vulkanWindow.cpp
++++ b/source/core/kyty/graphics/presentation/window/vulkanWindow.cpp
+@@ -722,6 +722,14 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
+ 	graphics.indirect_draws_enabled = device_features.multiDrawIndirect == VK_TRUE &&
+ 	                                  device_features.drawIndirectFirstInstance == VK_TRUE &&
+ 	                                  features12.drawIndirectCount == VK_TRUE;
++	const auto own_families = physical_device.getQueueFamilyProperties();
++	graphics.sparse_buffers_enabled =
++	    supported2.features.sparseBinding == VK_TRUE && supported2.features.sparseResidencyBuffer == VK_TRUE &&
++	    graphics.physical_device_properties.sparseProperties.residencyNonResidentStrict == VK_TRUE &&
++	    queue_family < own_families.size() &&
++	    static_cast<bool>(own_families[queue_family].queueFlags & vk::QueueFlagBits::eSparseBinding);
++	device_features.sparseBinding         = graphics.sparse_buffers_enabled ? VK_TRUE : VK_FALSE;
++	device_features.sparseResidencyBuffer = graphics.sparse_buffers_enabled ? VK_TRUE : VK_FALSE;
+ 	device_features.shaderInt64 = VK_TRUE;
+ 	device_features.shaderFloat64 =
+ 	    supported2.features.shaderFloat64 && float_controls.shaderSignedZeroInfNanPreserveFloat64;
