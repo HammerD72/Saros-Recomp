@@ -571,6 +571,12 @@ with mounted_archive(*map(Path, sys.argv[2:])):
             reduced=False)
         self.assertIn(b"[SarosNativeFXAA DeviceProfile]", perf)
         self.assertIn(b"+CVars=r.Nanite.MaxPixelsPerEdge=4", perf)
+        # The game bakes the light of an area with ray tracing and keeps the screen black until that is done.
+        for reduced in (False, True):
+            native = build_performance_profile.native_profile(
+                build_performance_profile.configure(patched_profiles, "selectable", allow_variant=True), reduced)
+            self.assertIn(b"\n+CVars=r.RayTracing=1\n", native)
+            self.assertNotIn(b"r.RayTracing=0", native)
 
     def test_cutscenes_do_not_seek_intros_and_language_setting_maps_env(self):
         env_30 = json.loads((play.WINDOWS / "30fps-environment.json").read_text(encoding="utf-8"))
@@ -740,7 +746,7 @@ with mounted_archive(*map(Path, sys.argv[2:])):
                   patch.object(play, "KIT", kit),
                   patch.object(play, "prepare_guest", side_effect=fake_prepare_guest) as prep_mock,
                   patch.object(play.build_display_profile, "build", side_effect=fake_build_display),
-                  patch.object(play.build_performance_profile, "build", side_effect=fake_build_perf),
+                  patch.object(play.build_performance_profile, "build", side_effect=fake_build_perf) as perf_mock,
                   patch.object(play, "install_host", side_effect=fake_install_host),
                   patch.object(play.pc_settings, "build_pak"),
                   patch.object(play, "launch", side_effect=fake_launch),
@@ -759,6 +765,32 @@ with mounted_archive(*map(Path, sys.argv[2:])):
                     self.assertEqual(play.run(args), 0)
                 self.assertIn("progress 1 Already built", buf2.getvalue())
                 self.assertEqual(prep_mock.call_count, 1)
+
+                # An installation whose profile was made by an older kit gets the new one, once, without another conversion.
+                self.assertEqual(perf_mock.call_count, 1)
+                for old in ({"profile": "0" * 64}, {}):
+                    receipt = play.read_json(workspace / "prepared.json")
+                    del receipt["profile"]
+                    (workspace / "prepared.json").write_text(json.dumps(receipt | old), encoding="utf-8")
+                    calls = perf_mock.call_count
+                    for _ in range(2):
+                        with patch.object(sys, "stdout", io.StringIO()):
+                            self.assertEqual(play.run(args), 0)
+                        self.assertEqual(perf_mock.call_count, calls + 1)
+                    self.assertEqual(prep_mock.call_count, 1)
+
+                # Interrupted in the middle, that update is done again at the next start, still without a conversion.
+                receipt = play.read_json(workspace / "prepared.json")
+                del receipt["profile"]
+                (workspace / "prepared.json").write_text(json.dumps(receipt), encoding="utf-8")
+                perf_mock.side_effect = OSError("interrupted")
+                with patch.object(sys, "stdout", io.StringIO()), self.assertRaisesRegex(OSError, "interrupted"):
+                    play.run(args)
+                perf_mock.side_effect = fake_build_perf
+                with patch.object(sys, "stdout", io.StringIO()):
+                    self.assertEqual(play.run(args), 0)
+                self.assertEqual(prep_mock.call_count, 1)
+                self.assertIn("profile", play.read_json(workspace / "prepared.json"))
 
                 # A kit with a different relinker converts the game again, once, and records the new relinker.
                 updated = json.loads(manifest_path.read_text(encoding="utf-8"))
