@@ -719,6 +719,8 @@ def run_game(args, source, game, workspace, in_place):
     # The NVIDIA driver ignores the LOCALAPPDATA above: its Vulkan shader cache stays in the real
     # %LOCALAPPDATA%\NVIDIA\GLCache, one folder for every Saros.exe, which stops growing near 1 GiB.
     # Once full, every pipeline is compiled again each session and new ones freeze the game.
+    leave_steams_driver_cache()
+    driver_cache = None
     if "__GL_SHADER_DISK_CACHE_PATH" not in os.environ:
         driver_cache = (workspace / "cache" / "nvidia") if recomp_launcher else (workspace / "state" / "Local" / "NVIDIA")
         driver_cache.mkdir(parents=True, exist_ok=True)
@@ -742,9 +744,11 @@ def run_game(args, source, game, workspace, in_place):
                 play, final_environment, TITLE + "_" + VERSION, workspace / "last-shader-preparation.log",
                 (lambda text, share: emit_progress(True, share, text)) if recomp_launcher else None,
                 None if recomp_launcher or only_shaders or not sys.stdin or not sys.stdin.isatty()
-                else prepare_shaders.space_pressed)
-            if ready:  # The driver has all of them now, so the game takes each one when it needs it. That saves memory.
-                final_environment["KYTY_LIST_PREPARED"] = "1"
+                else prepare_shaders.space_pressed, driver_cache, only_shaders)
+            if ready is not None:
+                # Prepared: the driver has all of them, and the game takes each one when it needs it. That saves memory.
+                # Partly: the renderer builds the rest while the game runs, instead of all of it before the first picture.
+                final_environment["KYTY_LIST_PREPARED"] = "1" if ready else "partly"
                 # RC3 leaves out compute work that looks like a particle effect until its pipeline exists. Now none exists
                 # before its first use, and the first upload of the scenery looks like one: walls were missing for the
                 # whole session. Waiting is no problem here, a prepared pipeline takes 0.3 ms on average.
@@ -777,6 +781,14 @@ def run_game(args, source, game, workspace, in_place):
     if status:
         raise RuntimeError(f"Saros exited with code 0x{status & 0xffffffff:08x}. See {workspace / 'last-game.log'}")
     return 0
+
+
+def leave_steams_driver_cache():
+    """Steam gives each program that it starts a place of its own for the driver's shaders. The game would then have one place
+    when it is started through Steam and another one when it is not, and only one of them would be prepared."""
+    if os.environ.get("__GL_SHADER_DISK_CACHE_APP_NAME", "").lower().startswith("steam"):
+        for name in [name for name in os.environ if name.upper().startswith("__GL_SHADER_DISK_CACHE_")]:
+            del os.environ[name]
 
 
 def shader_list(play, args):

@@ -14,6 +14,7 @@ import json
 import os
 from pathlib import Path
 import queue
+import shutil
 import subprocess
 import sys
 import threading
@@ -22,6 +23,8 @@ import time
 MARK = "@@prepare "
 DONE, STOPPED = 0, 1
 RESULTS = {DONE: "done", STOPPED: "stopped", 2: "nothing to do", 3: "no suitable graphics card", 4: "failed"}
+# Settings that change nothing about the shaders. KYTY_PREPARE_THREADS is how many threads the preparation takes.
+IRRELEVANT = {"KYTY_PRESENT_MODE", "KYTY_SMART_TARGET_REFRESH", "KYTY_SHADER_CACHE_THREADS", "KYTY_PREPARE_THREADS"}
 QUIET_LIMIT = 300  # seconds without any progress: the driver hangs on a shader
 SAVE_LIMIT = 60  # seconds for saving what is ready
 
@@ -43,6 +46,9 @@ def main(play):
         while os.read(0, 1):
             pass
         stop.set()
+        # When the starter is gone, nobody else ends this process, and the driver lets only one program write its files.
+        time.sleep(SAVE_LIMIT)
+        ctypes.windll.kernel32.TerminateProcess(ctypes.c_void_p(-1), STOPPED)
 
     threading.Thread(target=wait_for_stop, daemon=True).start()
     callback_type = ctypes.CFUNCTYPE(ctypes.c_bool, ctypes.POINTER(Progress), ctypes.c_void_p)
@@ -90,8 +96,10 @@ def inputs(renderer, environment, lists):
     digest = hashlib.sha256(hashlib.sha256(renderer).digest())
     for path in lists:
         digest.update(path.read_bytes() if path.is_file() else b"-")
-    settings = sorted((name, value) for name, value in environment.items() if name.upper().startswith("KYTY_"))
-    digest.update(json.dumps([settings, drivers()]).encode())
+    # What was prepared is not in another folder of the driver, and not under another program name in it.
+    settings = sorted((name, value) for name, value in environment.items() if name.upper() not in IRRELEVANT and
+                      name.upper().startswith(("KYTY_", "__GL_SHADER_DISK_CACHE_")))
+    digest.update(json.dumps([settings, drivers(), Path(program()).name]).encode())
     return digest.hexdigest()
 
 
@@ -130,30 +138,67 @@ def available(play):
         return False
 
 
-def prepare(play, environment, title, log_path, show=None, skip=None):
-    """Build the shaders of the lists if that has not been done yet. True if everything is ready.
+def program(kit=Path(__file__).resolve().parents[2]):
+    """The Python for the preparation, under the file name of the game.
+
+    Graphics drivers keep apart what different programs have built, by the name of the program. NVIDIA's packs it as well, with
+    a dictionary of its own making for each program, and the file in _PipelineCache can hold only one dictionary. So the game
+    could read next to nothing of what python.exe had prepared, and built it again when it was needed."""
+    python = Path(sys.executable).resolve()
+    if kit not in python.parents:  # only in the kit's own folder, not in somebody's installation of Python
+        return str(python)
+    named = python.with_name("Saros.exe")
+    try:
+        if not named.is_file() or named.read_bytes() != python.read_bytes():
+            shutil.copyfile(python, named)
+        return str(named)
+    except OSError:
+        return str(python)
+
+
+def driver_cache_size(driver_cache):
+    """The size of the driver's tables of contents. It only grows, unless the driver or somebody else has emptied the folder."""
+    return sum(path.stat().st_size for path in Path(driver_cache).glob("GLCache/*/*/*.toc")) if driver_cache else 0
+
+
+def prepare(play, environment, title, log_path, show=None, skip=None, driver_cache=None, again=False):
+    """Build the shaders of the lists if that has not been done yet. True if everything is ready, None if there are no lists.
 
     show(text, share) tells the player how far it is. When skip() is true the game starts at once: what is ready by then
-    is kept, and the next start goes on from there."""
+    is kept, and the next start goes on from there. driver_cache is the folder of NVIDIA's driver, if it is only for this game.
+    again: try it also when it has failed before."""
     play = Path(play)
     cache = play / "_PipelineCache"
     lists = [play / "assets" / "pipelines" / (title + ".kpm"), cache / (title + ".shared.kpm")]
     if environment.get("KYTY_PIPELINE_MANIFEST") != "1" or not any(path.is_file() for path in lists):
-        return False
+        return None
     if not available(play):
-        return False
+        return None
     renderer = (play / "libs" / "kyty_gpu.prx").read_bytes()
     state_path = cache / (title + ".prepared")
     key = inputs(renderer, environment, lists)
     state = read_state(state_path)
+    cards = drivers()
+    folder, size = state.get("driver_cache") or (None, 0)
+    if state.get("drivers", cards) != cards or (folder == str(driver_cache) and driver_cache_size(driver_cache) < size):
+        # Another driver, or its folder was emptied. Whatever is left does not go together with what comes now, and it can be a gigabyte.
+        for path in cache.glob(title.split("_")[0] + "*.bin"):
+            path.unlink(missing_ok=True)
+        if driver_cache:
+            shutil.rmtree(Path(driver_cache) / "GLCache", ignore_errors=True)
+        state = {}
     if state.get("key") != key:
-        state = {"key": key, "tries": 0, "done": False}
-    if state["done"] and (cache / (title.split("_")[0] + ".bin")).is_file():
+        state = {"key": key}
+    # For another driver than that of an older PPSA07631.bin, the renderer puts a number into the name.
+    if state.get("done") and any(not path.name.endswith(".renderer.bin") for path in cache.glob(title.split("_")[0] + "*.bin")):
         return True
-    if state["tries"] >= 2:
-        return False  # it failed twice with the same files: the game builds its shaders itself, as before
+    if again:
+        state.update(failed=0, cut_off=0)
+    if state.get("failed", 0) >= 2 or state.get("cut_off", 0) >= 5:
+        print("The shaders are not prepared, because that did not work before. --prepare-shaders tries it again.", flush=True)
+        return False
     cache.mkdir(parents=True, exist_ok=True)
-    state["tries"] += 1
+    state.update(drivers=cards, done=False, cut_off=state.get("cut_off", 0) + 1)  # this one is taken back at the end
     state_path.write_text(json.dumps(state), encoding="utf-8")
     show = show or (lambda text, share: print(text, flush=True))
     if skip:
@@ -164,10 +209,20 @@ def prepare(play, environment, title, log_path, show=None, skip=None):
     first = last = None
     share = 0.0
     skipped = False
+    # The game loads its stored shaders with one thread. No game runs beside this: here it is half of the processor's threads.
+    its_environment = {name: value for name, value in environment.items() if name.upper() != "KYTY_SHADER_CACHE_THREADS"}
+    if environment.get("KYTY_PREPARE_THREADS"):
+        its_environment["KYTY_SHADER_CACHE_THREADS"] = environment["KYTY_PREPARE_THREADS"]
     with Path(log_path).open("w", encoding="utf-8", errors="replace") as log:
-        process = subprocess.Popen([sys.executable, "-I", "-B", __file__, str(play)], cwd=play, env=environment,
-                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8",
-                                   errors="replace", creationflags=getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0))
+        def start(python):
+            return subprocess.Popen([python, "-I", "-B", __file__, str(play)], cwd=play, env=its_environment,
+                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8",
+                                    errors="replace", creationflags=getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0))
+
+        try:
+            process = start(program())
+        except OSError:  # something on this PC does not let the copy run
+            process = start(sys.executable)
         lines = queue.Queue()
 
         def listen():
@@ -205,6 +260,8 @@ def prepare(play, environment, title, log_path, show=None, skip=None):
                 done = p["shaders_done"] + p["pipelines_done"]
                 if last is None or done != last["shaders_done"] + last["pipelines_done"]:
                     heard = now
+                if last and done < last["shaders_done"] + last["pipelines_done"]:
+                    first = None  # what was stored before is through, now the lists
                 last = p
                 if first is None and done:
                     first = (now, done)
@@ -227,19 +284,23 @@ def prepare(play, environment, title, log_path, show=None, skip=None):
                 while (line := lines.get_nowait()) is not None:
                     log.write(line.partition(MARK)[0])
             log.write(f"ended with {status} after {time.monotonic() - begin:.1f} s, {json.dumps(last)}\n")
-    state["done"] = status == DONE
-    if status == DONE or skipped:
-        state["tries"] = 0
+    # Without the code of the shaders there is nothing to build. A few are always missing: they are not in this version of the game.
+    state["done"] = status == DONE and (last is None or last["shaders_without_code"] * 10 <= last["shaders"])
+    state["driver_cache"] = [str(driver_cache), driver_cache_size(driver_cache)]
+    state["cut_off"] = 0
+    state["failed"] = 0 if status == DONE or skipped else state.get("failed", 0) + 1
     state["result"] = {"status": status, "seconds": round(time.monotonic() - begin, 1), "last": last}
     state_path.write_text(json.dumps(state), encoding="utf-8")
-    if status == DONE:
+    if state["done"]:
         show(f"All shaders are ready ({time.monotonic() - begin:.0f} s).", 1.0)
+    elif status == DONE:
+        print(f"The code of {last['shaders_without_code']:,} shaders was not found in the game files. The game builds them while it runs.", flush=True)
     elif skipped:
         print("The game starts now. The next start prepares the rest.", flush=True)
     else:
         what = RESULTS.get(status, f"code 0x{status & 0xffffffff:08x}")
         print(f"The shaders could not all be prepared ({what}). The game builds the rest while it runs. See {log_path}", flush=True)
-    return status == DONE
+    return state["done"]
 
 
 if __name__ == "__main__":

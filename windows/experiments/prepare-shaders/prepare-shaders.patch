@@ -46,10 +46,76 @@ index 6497902..093a7cf 100644
  	                           std::span<const vk::DescriptorSetLayoutBinding> bindings);
  
 diff --git a/source/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp b/source/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
-index 8bfefb9..634a2de 100644
+index 8bfefb9..39e62b3 100644
 --- a/source/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
 +++ b/source/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
-@@ -2260,7 +2260,7 @@ void PipelineCache::Save() {
+@@ -72,6 +72,10 @@ namespace Libs::Graphics {
+ namespace {
+ 
+ constexpr auto DriverCacheSaveInterval = std::chrono::minutes {1};
++// After a write of up to this size the next one can come a minute later, after one of up to twice the size two minutes later.
++constexpr size_t DriverCacheSavedEachInterval = 100'000'000;
++constexpr uint32_t VendorNvidia = 0x10de;
++constexpr uint32_t VendorIntel  = 0x8086;
+ constexpr auto SlowCreation             = std::chrono::seconds {5};
+ constexpr auto SlowCreationSaveInterval = std::chrono::seconds {20};
+ constexpr auto DriverCacheTimerPeriod   = std::chrono::milliseconds {250};
+@@ -2172,6 +2176,8 @@ void PipelineCache::InitializeDriverCache() {
+ 				PipelineCacheLog(
+ 				    "Vulkan pipeline cache: invalidating {} (driver or data mismatch)",
+ 				    path);
++			} else {
++				m_driver_cache_hash = payload_hash;
+ 			}
+ 		} else {
+ 			file.Close();
+@@ -2199,6 +2205,9 @@ void PipelineCache::InitializeDriverCache() {
+ 	if (!initial_data.empty()) {
+ 		PipelineCacheLog("Vulkan pipeline cache: loaded {:.2f} MB from {}",
+ 		                 static_cast<double>(initial_data.size()) / 1'000'000.0, path);
++		if (m_graphics.device.getPipelineCacheData(m_driver_cache, &m_driver_cache_saved, nullptr) != vk::Result::eSuccess) {
++			m_driver_cache_saved = 0;
++		}
+ 	} else {
+ 		PipelineCacheLog("Vulkan pipeline cache: initialized empty");
+ 	}
+@@ -2228,6 +2237,25 @@ void PipelineCache::CheckpointDriverCache(bool slow_creation) {
+ 	PostDueDriverCache();
+ }
+ 
++// A prepared pipeline comes out of the driver's cache. When it is not there, the preparation was for nothing: that is worth a line.
++void PipelineCache::CreateComputePipelineNow(Pipeline& pipeline, const ShaderModule& module) {
++	const bool prepared = m_prepared_modules.contains(module.id) && m_graphics.pipeline_cache_lookup_enabled;
++	if (prepared && FindComputePipeline(m_graphics, pipeline, module, m_driver_cache)) {
++		return;
++	}
++	const auto start = std::chrono::steady_clock::now();
++	CreatePipelineInternal(m_graphics, pipeline, module, m_driver_cache);
++	if (prepared) {
++		const auto ns    = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count();
++		const auto all   = m_prepared_built_again_ns.fetch_add(static_cast<uint64_t>(ns)) + static_cast<uint64_t>(ns);
++		const auto count = m_prepared_built_again.fetch_add(1) + 1;
++		if (count <= 10 || count % 50 == 0) {
++			PipelineCacheLog("[kyty-gpl] the driver did not have the prepared shader {:016x} and built it in {:.3f} s ({} so far, {:.1f} s in all)",
++			                 module.info.shader_hash, static_cast<double>(ns) / 1e9, count, static_cast<double>(all) / 1e9);
++		}
++	}
++}
++
+ void PipelineCache::NoteCreatedPipeline(std::chrono::steady_clock::time_point started) {
+ #if defined(ANYPS5_KYTY)
+ 	m_pipelines_created.fetch_add(1, std::memory_order_relaxed);
+@@ -2236,7 +2264,8 @@ void PipelineCache::NoteCreatedPipeline(std::chrono::steady_clock::time_point st
+ }
+ 
+ void PipelineCache::PostDueDriverCache() {
+-	if (!m_driver_cache_dirty) {
++	// Intel's driver can crash when the cache is copied while another thread builds into it: there it is saved at the end only.
++	if (!m_driver_cache_dirty || m_graphics.GetPhysicalDeviceProperties().vendorID == VendorIntel) {
+ 		return;
+ 	}
+ 	if (const auto now = std::chrono::steady_clock::now(); now >= m_next_driver_cache_save) {
+@@ -2260,7 +2289,7 @@ void PipelineCache::Save() {
  	}
  }
  
@@ -58,7 +124,7 @@ index 8bfefb9..634a2de 100644
  	if (m_driver_cache == nullptr || m_driver_cache_path.empty()) {
  		return;
  	}
-@@ -2278,8 +2278,9 @@ void PipelineCache::CheckpointAtProcessExit() {
+@@ -2278,8 +2307,9 @@ void PipelineCache::CheckpointAtProcessExit() {
  			done.set_value();
  		});
  	}
@@ -70,11 +136,91 @@ index 8bfefb9..634a2de 100644
  	}
  }
  
+@@ -2315,13 +2345,27 @@ void PipelineCache::WriteDriverCache() {
+ 	size_t               size = 0;
+ 	vk::Result           result;
+ 	std::vector<uint8_t> payload;
++	const auto           pause = [&](bool again) {
++		std::lock_guard lock(m_driver_cache_mutex);
++		m_driver_cache_dirty     = m_driver_cache_dirty || again;
++		m_next_driver_cache_save = m_driver_cache_posted +
++		                           DriverCacheSaveInterval * static_cast<int>(1 + size / DriverCacheSavedEachInterval);
++	};
+ 	for (uint32_t attempt = 0; attempt < 3; attempt++) {
+ 		size   = 0;
+ 		result = m_graphics.device.getPipelineCacheData(source, &size, nullptr);
++		if (result == vk::Result::eSuccess && size != 0 && size == m_driver_cache_saved && source == m_driver_cache &&
++		    m_graphics.GetPhysicalDeviceProperties().vendorID == VendorNvidia) {
++			// Pipelines were created, but they came out of the cache: this driver only ever adds to it.
++			m_graphics.device.destroyPipelineCache(merged, nullptr);
++			return;
++		}
+ 		if (result != vk::Result::eSuccess || size == 0 ||
+ 		    size > std::numeric_limits<uint32_t>::max()) {
+ 			break;
+ 		}
++		// Room for what other threads add meanwhile.
++		size += size_t {8} << 20u;
+ 		payload.resize(size);
+ 		result = m_graphics.device.getPipelineCacheData(source, &size, payload.data());
+ 		if (result != vk::Result::eIncomplete) {
+@@ -2333,14 +2377,20 @@ void PipelineCache::WriteDriverCache() {
+ 	    size > std::numeric_limits<uint32_t>::max()) {
+ 		PipelineCacheLog("Vulkan pipeline cache: save failed ({}, {:.2f} MB)",
+ 		                 vk::to_string(result), static_cast<double>(size) / 1'000'000.0);
++		pause(true);
+ 		return;
+ 	}
+ 	payload.resize(size);
+ 	auto       prefix       = DriverCacheSignature(m_graphics.GetPhysicalDeviceProperties());
+ 	const auto payload_hash = XXH3_64bits(payload.data(), payload.size());
++	if (payload_hash == m_driver_cache_hash) {
++		pause(false);
++		return;
++	}
+ 	prefix.append(reinterpret_cast<const char*>(&payload_hash), sizeof(payload_hash));
+ 	if (!Common::File::CreateDirectories(m_driver_cache_path.parent_path())) {
+ 		PipelineCacheLog("Vulkan pipeline cache: failed to create cache directory");
++		pause(true);
+ 		return;
+ 	}
+ 	auto temp_path = m_driver_cache_path;
+@@ -2362,8 +2412,12 @@ void PipelineCache::WriteDriverCache() {
+ 	if (!written || error) {
+ 		PipelineCacheLog("Vulkan pipeline cache: failed to write {}",
+ 		                 Common::PathToString(m_driver_cache_path));
++		pause(true);
+ 		return;
+ 	}
++	m_driver_cache_saved = source == m_driver_cache ? size : 0;
++	m_driver_cache_hash  = payload_hash;
++	pause(false);
+ 	PipelineCacheLog("Vulkan pipeline cache: saved {:.2f} MB to {}",
+ 	                 static_cast<double>(payload.size()) / 1'000'000.0,
+ 	                 Common::PathToString(m_driver_cache_path));
+@@ -3536,7 +3590,7 @@ void PipelineCache::AsyncPipelineWorker() {
+ 		pipeline.native_bindings = job.native;
+ 		const auto started = std::chrono::steady_clock::now();
+ 		if (job.compute) {
+-			CreatePipelineInternal(m_graphics, pipeline, *job.module, m_driver_cache);
++			CreateComputePipelineNow(pipeline, *job.module);
+ 		} else {
+ #if defined(ANYPS5_KYTY)
+ 			if (!CreateGraphicsPipelineFast(pipeline, job.key, job.stages))
+@@ -5400,7 +5454,7 @@ PipelineCache::Pipeline& PipelineCache::GetComputePipeline(const ShaderComputeIn
+ 			stall.emplace(*this);
+ #endif
+ 		}
+-		CreatePipelineInternal(m_graphics, pipeline, module, m_driver_cache);
++		CreateComputePipelineNow(pipeline, module);
+ 	}
+ 	NoteCreatedPipeline(started);
+ 	NoteUse(pipeline, stages);
 diff --git a/source/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineCache.h b/source/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineCache.h
-index 379dda9..05379d8 100644
+index 379dda9..b7a8b59 100644
 --- a/source/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineCache.h
 +++ b/source/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineCache.h
-@@ -373,6 +373,11 @@ struct DrawRenderState {
+@@ -373,6 +373,15 @@ struct DrawRenderState {
  	}
  };
  
@@ -82,11 +228,15 @@ index 379dda9..05379d8 100644
 +// in its cache. A pipeline is then taken from there when something uses it, and not all of them at the start: the driver
 +// needs more than half a megabyte of memory for each one that exists.
 +[[nodiscard]] bool PipelineListPrepared();
++// The start does not wait for the compute pipelines of the stored shaders: they are prepared, or the workers of the lists build them.
++[[nodiscard]] bool StoredPipelinesCanWait();
++// From now on the lists count as not prepared, whatever KYTY_LIST_PREPARED says.
++void DistrustPreparedLists();
 +
  class ShaderStoreWriter {
  public:
  	ShaderStoreWriter();
-@@ -415,7 +420,7 @@ public:
+@@ -415,7 +424,7 @@ public:
  	~PipelineCache();
  	KYTY_CLASS_NO_COPY(PipelineCache);
  	void Save();
@@ -95,7 +245,7 @@ index 379dda9..05379d8 100644
  
  	struct Pipeline {
  		vk::PipelineLayout      pipeline_layout       = nullptr;
-@@ -501,6 +506,20 @@ public:
+@@ -501,6 +510,27 @@ public:
  		return m_pipeline_waiting;
  	}
  
@@ -111,13 +261,43 @@ index 379dda9..05379d8 100644
 +	};
 +	[[nodiscard]] ListProgress GetListProgress() const;
 +	// Called before the constructor. The kit's list is in this folder, and nothing of the game is read.
++	// For the preparation: how far the constructor is with the shaders that earlier sessions have stored, and a way to make it stop there.
++	struct WarmUpState {
++		uint32_t jobs = 0;
++		uint32_t done = 0;
++	};
++	[[nodiscard]] static WarmUpState GetWarmUpState();
++	static void                      StopWarmUp();
 +	static void PrepareListsOnly(const std::filesystem::path& folder);
 +
  	enum class TableStatus : uint8_t {
  		Ready,
  		Pending,
+@@ -594,6 +624,13 @@ private:
+ 	std::chrono::steady_clock::time_point m_next_driver_cache_save;
+ 	std::chrono::steady_clock::time_point m_driver_cache_posted;
+ 	bool                          m_driver_cache_dirty = false;
++	// The stored shaders that the driver has by what KYTY_LIST_PREPARED says, and those that it had to build all the same.
++	std::unordered_set<uint64_t> m_prepared_modules;
++	std::atomic<uint32_t>        m_prepared_built_again = 0;
++	std::atomic<uint64_t>        m_prepared_built_again_ns = 0;
++	// The size of what the file has already, and its hash.
++	size_t                        m_driver_cache_saved = 0;
++	uint64_t                      m_driver_cache_hash  = 0;
+ 	std::unordered_map<GraphicsPipelineKey, Pipeline, GraphicsPipelineKeyHash> m_graphics_pipelines;
+ 	std::unordered_map<GraphicsPipelineKey, Pipeline, GraphicsPipelineKeyHash> m_native_graphics_pipelines;
+ 	std::unordered_map<uint64_t, Pipeline>                                     m_compute_pipelines;
+@@ -821,6 +858,8 @@ private:
+ 	void ClaimComputePipeline(uint64_t module_id);
+ 	void InitializeDriverCache();
+ 	void CheckpointDriverCache(bool slow_creation = false);
++	[[nodiscard]] bool HasPreparedPipelines(const ModuleMap& modules);
++	void               CreateComputePipelineNow(Pipeline& pipeline, const ShaderModule& module);
+ 	void NoteCreatedPipeline(std::chrono::steady_clock::time_point started);
+ 	void PostDueDriverCache();
+ 	void WriteDriverCache();
 diff --git a/source/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineManifest.cpp b/source/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineManifest.cpp
-index 8f510e2..33d2a7d 100644
+index 8f510e2..bc87095 100644
 --- a/source/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineManifest.cpp
 +++ b/source/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineManifest.cpp
 @@ -1492,6 +1492,7 @@ struct PipelineCache::ManifestState {
@@ -128,22 +308,36 @@ index 8f510e2..33d2a7d 100644
  	std::vector<std::vector<uint32_t>> module_pipelines;
  	std::vector<uint8_t>               missing_modules;
  	std::vector<uint32_t>              module_rank;
-@@ -1753,6 +1754,31 @@ const ShaderModule* PipelineCache::FindCompiledModule(
+@@ -1753,6 +1754,45 @@ const ShaderModule* PipelineCache::FindCompiledModule(
  	return nullptr;
  }
  
 +static std::filesystem::path g_prepared_lists;
++static std::atomic_bool      g_lists_distrusted = false;
 +
 +void PipelineCache::PrepareListsOnly(const std::filesystem::path& folder) {
 +	g_prepared_lists = folder;
 +}
 +
-+bool PipelineListPrepared() {
-+	static const bool prepared = [] {
-+		const char* value = std::getenv("KYTY_LIST_PREPARED");
-+		return value != nullptr && std::string_view(value) == "1";
++// KYTY_LIST_PREPARED: "1", the driver has everything on the lists. "partly": a preparation was cut short, or failed.
++static std::string_view ListsPrepared() {
++	static const std::string value = [] {
++		const char* setting = std::getenv("KYTY_LIST_PREPARED");
++		return std::string(setting != nullptr ? setting : "");
 +	}();
-+	return prepared && g_prepared_lists.empty();
++	return value;
++}
++
++bool StoredPipelinesCanWait() {
++	return (ListsPrepared() == "1" || ListsPrepared() == "partly") && g_prepared_lists.empty();
++}
++
++bool PipelineListPrepared() {
++	return ListsPrepared() == "1" && g_prepared_lists.empty() && !g_lists_distrusted.load(std::memory_order_relaxed);
++}
++
++void DistrustPreparedLists() {
++	g_lists_distrusted.store(true, std::memory_order_relaxed);
 +}
 +
 +static size_t ManifestThreads() {
@@ -160,7 +354,7 @@ index 8f510e2..33d2a7d 100644
  void PipelineCache::OpenManifest() {
  	const bool warm   = Config::PipelineManifestEnabled();
  	const bool record = Config::PipelineManifestRecord() || warm;
-@@ -1767,7 +1793,10 @@ void PipelineCache::OpenManifest() {
+@@ -1767,7 +1807,10 @@ void PipelineCache::OpenManifest() {
  	OpenUseOrder(std::filesystem::path("_PipelineCache") / (stem + ".use"));
  	std::vector<std::filesystem::path> folders;
  	std::filesystem::path              assets;
@@ -172,7 +366,7 @@ index 8f510e2..33d2a7d 100644
  		assets = Common::PathFromUtf8(base) / "assets" / "pipelines";
  		folders.push_back(assets);
  	}
-@@ -1929,7 +1958,7 @@ void PipelineCache::OpenManifest() {
+@@ -1929,7 +1972,7 @@ void PipelineCache::OpenManifest() {
  	} else {
  		AddManifestRecords(all);
  	}
@@ -181,7 +375,7 @@ index 8f510e2..33d2a7d 100644
  		state.threads.emplace_back([this](const std::stop_token& stop) { ManifestWorker(stop); });
  	}
  	state.code_path   = folders.back() / (stem + ".code");
-@@ -2007,6 +2036,7 @@ std::pair<uint32_t, uint32_t> PipelineCache::AddManifestRecords(PipelineManifest
+@@ -2007,6 +2050,7 @@ std::pair<uint32_t, uint32_t> PipelineCache::AddManifestRecords(PipelineManifest
  			state.module_rank.push_back(UseRank(module.ProgramHash()));
  			state.modules.push_back(nullptr);
  			state.module_failed.push_back(0);
@@ -189,7 +383,7 @@ index 8f510e2..33d2a7d 100644
  			state.module_pipelines.emplace_back();
  			for (const auto hash: {module.code_hash, module.back_hash}) {
  				if (hash == 0) continue;
-@@ -3678,8 +3708,11 @@ void PipelineCache::CodeStoreThread(const std::stop_token& stop) {
+@@ -3678,8 +3722,11 @@ void PipelineCache::CodeStoreThread(const std::stop_token& stop) {
  		std::ranges::sort(hashes);
  		return hashes;
  	};
@@ -203,7 +397,7 @@ index 8f510e2..33d2a7d 100644
  		if (ScanGameFiles(stop, append) && !stop.stop_requested()) {
  			std::vector<uint32_t> words {ScanMark, ScanVersion};
  			for (const auto hash: missing()) {
-@@ -3820,7 +3853,8 @@ void PipelineCache::BuildManifestModule(uint32_t index, std::span<const uint32_t
+@@ -3820,7 +3867,8 @@ void PipelineCache::BuildManifestModule(uint32_t index, std::span<const uint32_t
  
  	const auto finish = [&](const ShaderModule* module, bool built) {
  		if (guest_traversal) {
@@ -213,7 +407,7 @@ index 8f510e2..33d2a7d 100644
  				CreateManifestComputePipeline(*module, built ? spirv : std::vector<uint32_t> {},
  				                              record.from_assets);
  			}
-@@ -3840,6 +3874,7 @@ void PipelineCache::BuildManifestModule(uint32_t index, std::span<const uint32_t
+@@ -3840,6 +3888,7 @@ void PipelineCache::BuildManifestModule(uint32_t index, std::span<const uint32_t
  				state.failed++;
  			} else {
  				(built ? state.built : state.found)++;
@@ -221,7 +415,7 @@ index 8f510e2..33d2a7d 100644
  				state.build_ns += built ? elapsed : 0u;
  				if (built) {
  					state.module_time.Add(static_cast<double>(elapsed) / 1e9);
-@@ -3870,7 +3905,8 @@ void PipelineCache::BuildManifestModule(uint32_t index, std::span<const uint32_t
+@@ -3870,7 +3919,8 @@ void PipelineCache::BuildManifestModule(uint32_t index, std::span<const uint32_t
  			}
  		}
  		state.available.notify_all();
@@ -231,7 +425,7 @@ index 8f510e2..33d2a7d 100644
  			CreateManifestComputePipeline(*module, built ? spirv : std::vector<uint32_t> {},
  			                              record.from_assets);
  		}
-@@ -3953,12 +3989,14 @@ void PipelineCache::CreateManifestPipeline(uint32_t index) {
+@@ -3953,12 +4003,14 @@ void PipelineCache::CreateManifestPipeline(uint32_t index) {
  		std::scoped_lock lock(state.mutex);
  		return state.warm_pipelines[index];
  	}();
@@ -247,7 +441,7 @@ index 8f510e2..33d2a7d 100644
  			}
  		}
  	}
-@@ -3971,6 +4009,11 @@ void PipelineCache::CreateManifestPipeline(uint32_t index) {
+@@ -3971,6 +4023,11 @@ void PipelineCache::CreateManifestPipeline(uint32_t index) {
  		state.pipelines_failed++;
  		return;
  	}
@@ -259,7 +453,7 @@ index 8f510e2..33d2a7d 100644
  	UsePairedStages(stages);
  	for (size_t i = 0; i < stages.size(); i++) {
  		key.stage_ids[i] = stages[i] != nullptr ? stages[i]->id : 0u;
-@@ -4082,6 +4125,27 @@ PipelineCache::ManifestBacklog PipelineCache::GetManifestBacklog() const {
+@@ -4082,6 +4139,27 @@ PipelineCache::ManifestBacklog PipelineCache::GetManifestBacklog() const {
  	return backlog;
  }
  
@@ -288,18 +482,111 @@ index 8f510e2..33d2a7d 100644
  	auto&            state = *m_manifest;
  	std::scoped_lock lock(state.mutex);
 diff --git a/source/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineSerialization.cpp b/source/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineSerialization.cpp
-index e6d0407..b931e47 100644
+index e6d0407..b726774 100644
 --- a/source/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineSerialization.cpp
 +++ b/source/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineSerialization.cpp
-@@ -278,7 +278,7 @@ void PipelineCache::WarmUp(const std::filesystem::path& path) {
+@@ -11,6 +11,7 @@
+ #include "graphics/shader/recompiler/ir/Serialize.h"
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <chrono>
+ #include <cstring>
+ #include <fmt/format.h>
+@@ -206,6 +207,51 @@ struct PipelineCache::StoreRecord {
+ 	ShaderTessellationInputInfo                  layout;
+ };
+ 
++static std::atomic<uint32_t> g_warm_up_jobs    = 0;
++static std::atomic<uint32_t> g_warm_up_done    = 0;
++static std::atomic_bool      g_warm_up_stopped = false;
++
++PipelineCache::WarmUpState PipelineCache::GetWarmUpState() {
++	return {.jobs = g_warm_up_jobs, .done = g_warm_up_done};
++}
++
++void PipelineCache::StopWarmUp() {
++	g_warm_up_stopped = true;
++}
++
++// KYTY_LIST_PREPARED says that the driver has the pipelines of the lists. But a driver can keep apart what different programs
++// have built, and its folder can have been emptied. Then every one of them would stop the game when it is used first. So this
++// looks for some of the larger ones, without building any.
++bool PipelineCache::HasPreparedPipelines(const ModuleMap& modules) {
++	constexpr size_t Probes = 16;
++	if (!m_graphics.pipeline_cache_lookup_enabled || m_driver_cache == nullptr) {
++		return true;
++	}
++	std::vector<const ShaderModule*> large;
++	for (const auto* module: modules | std::views::values) {
++		if (module != nullptr && module->info.stage == ShaderType::Compute && !module->info.table_mode &&
++		    module->spirv_words >= 4000) {
++			large.push_back(module);
++		}
++	}
++	std::ranges::sort(large, {}, &ShaderModule::id);
++	const auto step   = std::max<size_t>(large.size() / Probes, 1);
++	size_t     looked = 0;
++	size_t     found  = 0;
++	for (size_t i = 0; i < large.size() && looked < Probes; i += step) {
++		Pipeline pipeline;
++		looked++;
++		if (FindComputePipeline(m_graphics, pipeline, *large[i], m_driver_cache)) {
++			found++;
++			large[i]->pipeline_requested = true;
++			m_compute_pipelines.try_emplace(large[i]->id, pipeline);
++		}
++	}
++	Log::WriteToConsoleAndLog(fmt::format("Shader cache: the driver has {} of {} prepared pipelines that were looked for{}\n", found,
++	                                      looked, found * 2 >= looked ? "" : ". The lists are built again while the game runs"));
++	return found * 2 >= looked;
++}
++
+ void PipelineCache::WarmUp(const std::filesystem::path& path) {
+ 	if (path.empty()) {
+ 		return;
+@@ -278,7 +324,7 @@ void PipelineCache::WarmUp(const std::filesystem::path& path) {
  		});
  	}
  	for (const auto* module: modules | std::views::values) {
 -		if (module != nullptr && module->info.stage == ShaderType::Compute) {
-+		if (module != nullptr && module->info.stage == ShaderType::Compute && !PipelineListPrepared()) {
++		if (module != nullptr && module->info.stage == ShaderType::Compute && !StoredPipelinesCanWait()) {
  			module->pipeline_requested = true;
  			jobs.emplace_back([this, module, &pipeline = m_compute_pipelines[module->id]](vk::PipelineCache cache) {
  				CreatePipelineInternal(m_graphics, pipeline, *module, cache);
+@@ -286,7 +332,20 @@ void PipelineCache::WarmUp(const std::filesystem::path& path) {
+ 			});
+ 		}
+ 	}
+-	const auto                     threads = WarmUpThreads(jobs.size());
++	if (PipelineListPrepared()) {
++		if (HasPreparedPipelines(modules)) {
++			for (const auto id: modules | std::views::keys) {
++				m_prepared_modules.insert(id);
++			}
++		} else {
++			DistrustPreparedLists();
++		}
++	}
++	g_warm_up_jobs = static_cast<uint32_t>(jobs.size());
++	// When the driver has nothing, one thread needs half a minute for the pipelines of draws alone, before the first picture.
++	const bool                     missing = StoredPipelinesCanWait() && !PipelineListPrepared();
++	const auto                     threads = missing ? std::max<size_t>(1, std::min<size_t>(Common::ParallelThreads(), jobs.size()))
++	                                                 : WarmUpThreads(jobs.size());
+ 	std::vector<vk::PipelineCache> caches(threads);
+ 	const bool                     shared  = WarmUpSharedCache(m_graphics);
+ 	for (auto& cache: caches) {
+@@ -297,8 +356,9 @@ void PipelineCache::WarmUp(const std::filesystem::path& path) {
+ 	}
+ 	std::atomic_size_t next = 0;
+ 	const auto         work = [&](size_t thread) {
+-		for (auto i = next++; i < jobs.size(); i = next++) {
++		for (auto i = next++; i < jobs.size() && !g_warm_up_stopped; i = next++) {
+ 			jobs[i](caches[thread]);
++			g_warm_up_done++;
+ 		}
+ 	};
+ 	{
 diff --git a/source/core/kyty/graphics/presentation/window/vulkanWindow.cpp b/source/core/kyty/graphics/presentation/window/vulkanWindow.cpp
 index f3632f9..6f7c1f7 100644
 --- a/source/core/kyty/graphics/presentation/window/vulkanWindow.cpp
@@ -406,10 +693,10 @@ index 0000000..aa6bc88
 +#endif
 diff --git a/source/core/libs/prx/libSceAgcDriver/KytyShim/src/Prepare.cpp b/source/core/libs/prx/libSceAgcDriver/KytyShim/src/Prepare.cpp
 new file mode 100644
-index 0000000..7fe165f
+index 0000000..f06c879
 --- /dev/null
 +++ b/source/core/libs/prx/libSceAgcDriver/KytyShim/src/Prepare.cpp
-@@ -0,0 +1,112 @@
+@@ -0,0 +1,134 @@
 +#include "prx/libSceAgcDriver/KytyShim/include/KytyPrepare.h"
 +#include "prx/libSceAgcDriver/KytyShim/src/Runtime.hpp"
 +
@@ -423,11 +710,13 @@ index 0000000..7fe165f
 +#include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 +#include "loader/systemContent.h"
 +
++#include <algorithm>
 +#include <chrono>
 +#include <cstdint>
 +#include <cstdio>
 +#include <exception>
 +#include <filesystem>
++#include <stop_token>
 +#include <string>
 +#include <thread>
 +
@@ -472,9 +761,31 @@ index 0000000..7fe165f
 +
 +    PipelineCache::PrepareListsOnly(std::filesystem::current_path() / "assets" / "pipelines");
 +    bool finished = false;
++    bool goOn = true;
 +    KytyPrepareProgress told{.size = sizeof(KytyPrepareProgress)};
++    const auto tell = [&] {
++        told.video_memory_mib = VideoMemoryMib(graphics);
++        told.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
++        return callback == nullptr || callback(&told, context);
++    };
++    // The cache first builds what earlier sessions have stored. After a driver update that is most of the work, so it is told as well,
++    // by a thread of its own: the cache has to be made on this one.
++    std::jthread teller([&](const std::stop_token& stop) {
++        while (!stop.stop_requested()) {
++            const auto stored = PipelineCache::GetWarmUpState();
++            told.shaders = stored.jobs;
++            told.shaders_done = std::min(stored.done, stored.jobs);
++            if (goOn && !tell()) {
++                goOn = false;
++                PipelineCache::StopWarmUp();
++            }
++            std::this_thread::sleep_for(std::chrono::milliseconds(100));
++        }
++    });
 +    auto* cache = new PipelineCache(graphics, nullptr, store);
-+    for (;;) {
++    teller.request_stop();
++    teller.join();
++    while (goOn) {
 +        const auto progress = cache->GetListProgress();
 +        finished = progress.finished;
 +        told.shaders = progress.shaders;
@@ -483,10 +794,8 @@ index 0000000..7fe165f
 +        told.pipelines = progress.pipelines;
 +        told.pipelines_done = progress.pipelines_done;
 +        told.failed = progress.failed;
-+        told.video_memory_mib = VideoMemoryMib(graphics);
-+        told.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-+        const bool goOn = callback == nullptr || callback(&told, context);
-+        if (finished || !goOn) break;
++        goOn = tell();
++        if (finished) break;
 +        std::this_thread::sleep_for(std::chrono::milliseconds(250));
 +    }
 +    if (finished) {
