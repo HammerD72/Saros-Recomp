@@ -77,6 +77,7 @@ OPTIONS = [
     Option("graphics", "lens_flare", "Lens flare", ON_OFF, {"off": cvar("r.LensFlareQuality=0")}),
     Option("input", "mouse_look", "Mouse aiming",
            {"default": "Direct camera input", "stick": "Virtual right stick"}, {"stick": {"aim": "stick"}}),
+    Option("input", "mouse_aim_assist", "Aim assist with the mouse", {"default": "Off", "on": "On"}, {}),
     Option("input", "prompts", "Button prompts",
            {"default": "Automatic", "keyboard": "Keyboard and mouse", "controller": "Controller"},
            {n: {"prompts": n} for n in ("keyboard", "controller")}),
@@ -274,6 +275,10 @@ def build_pak(repak, original, profile_pak, destination, values, controls, keybo
     mode = values["graphics", "texture_filter"]
     groups = filter_groups(get(original, "Guest/Config/DefaultDeviceProfiles.ini"), mode) if mode != "default" else []
     lines = applied(values, "cvar")
+    if keyboard and values["input", "mouse_aim_assist"] != "on":
+        # The game's main switch. The two aim assist settings in its own menu cover magnetism and friction only, not the
+        # shots that hit near a target (auto hit) or the jump onto a target when the aim begins (target snap).
+        lines.append("AimAssist.Active=0")
     lines += ["r.SetRes=%dx%df" % size, "r.DynamicRes.MinScreenPercentage=100",
               "r.DynamicRes.MaxScreenPercentage=100", "r.ScreenPercentage=100", "r.FidelityFX.FI.Enabled=0"]
     if high_vblank(values["display", "frame_limit"], size):

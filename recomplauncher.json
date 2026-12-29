@@ -420,6 +420,18 @@
       "defaults": { "input/mouse_look": "default" }
     },
     {
+      "id": "mouse_aim_assist",
+      "label": "Aim Assist with the Mouse",
+      "help": "Keep the game's aim assist while the camera input is mouse and keyboard. Off also applies to a controller used in that mode.",
+      "group": "Controls",
+      "in": "settings",
+      "choices": [
+        { "label": "Off", "set": { "input/mouse_aim_assist": "default" } },
+        { "label": "On", "set": { "input/mouse_aim_assist": "on" } }
+      ],
+      "defaults": { "input/mouse_aim_assist": "default" }
+    },
+    {
       "id": "prompts",
       "label": "Button Prompts",
       "help": "Switch button icons automatically or lock them to one input device.",
