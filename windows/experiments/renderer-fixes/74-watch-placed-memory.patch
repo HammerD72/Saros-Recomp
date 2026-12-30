@@ -1,0 +1,154 @@
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.h b/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.h
+index 4f6fb7ba368a43128923a2e772fdfb2d09ecc9e6..6db4125f1382d815cb2fa872350ca436dba4d3b3 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.h
++++ b/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.h
+@@ -137,6 +137,10 @@ public:
+ 		return region < TRACKER_ADDRESS_SIZE / TRACKER_REGION_SIZE ? m_region_registrations[region].load(std::memory_order_acquire)
+ 		                                                           : 0;
+ 	}
++	// The memory was mapped, or opened for the game's writes, anew: see RenderContext::MemoryPlacedAnew.
++	void MarkPlacedAnew(uint64_t vaddr, uint64_t size) noexcept {
++		m_memory_tracker.MarkRegionAsCpuModifiedUnlessGpuDirty(vaddr, size);
++	}
+ 	[[nodiscard]] bool DeferredProtectionPending(uint64_t vaddr) const { return m_memory_tracker.DeferredProtectionPending(vaddr); }
+ 	void CollectMappedRegisteredRanges(const RangeSet& mapped, uint64_t begin, uint64_t end,
+ 	                                   std::vector<std::pair<uint64_t, uint64_t>>& ranges) const;
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/renderContext.cpp b/source/core/kyty/graphics/host_gpu/renderer/renderContext.cpp
+index 5ca8ce2c74f15e2ec1ea44cf3fe1d2100238902b..e7ff2a1510e66ddfe3b314b17f9f0ac7d843776d 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/renderContext.cpp
++++ b/source/core/kyty/graphics/host_gpu/renderer/renderContext.cpp
+@@ -490,6 +490,41 @@ void RenderContext::MapMemory(uint64_t vaddr, uint64_t size) {
+ 	}
+ }
+ 
++static bool WatchesPlacedMemory() {
++	static const bool enabled = [] {
++		const char* value = std::getenv("KYTY_WATCH_PLACED_MEMORY");
++		return value == nullptr || value[0] != '0';
++	}();
++	return enabled;
++}
++
++// The game has mapped this memory anew.  With that the system has taken away the protection by which the write watch notices the game's next write.  A page that still counted as unchanged since its
++// last upload then kept the old bytes on the GPU for good, whatever the game wrote there.  In Saros that hit the memory from
++// which the geometry pages of Nanite are unpacked while a level loads: some of them held the bytes of something else, large
++// pieces of the scenery flew about, and the shadow maps had holes.
++// So such pages count as changed, and those that stay watched, because the GPU has written them or a texture lies there, are
++// protected again.  KYTY_WATCH_PLACED_MEMORY=0 leaves the write watch as it was, as before, to compare.
++void RenderContext::MemoryPlacedAnew(uint64_t vaddr, uint64_t size) {
++	if (!WatchesPlacedMemory() || size == 0) {
++		return;
++	}
++	m_buffer_cache.MarkPlacedAnew(vaddr, size);
++	m_page_manager.ReapplyProtection(vaddr, size);
++}
++
++// The same when the game changes the protection of memory that stays mapped: the renderer's own protection is gone after it,
++// whatever the new one is.  Here the old contents still matter.  Where a shader has written through an address, that is only
++// noted a little later, so such pages are left as they are.
++void RenderContext::MemoryProtectedAnew(uint64_t vaddr, uint64_t size, bool writable) {
++	if (!WatchesPlacedMemory() || size == 0) {
++		return;
++	}
++	if (writable) {
++		m_buffer_cache.InvalidateStored(vaddr, size, false);
++	}
++	m_page_manager.ReapplyProtection(vaddr, size);
++}
++
+ void RenderContext::UnmapMemory(uint64_t vaddr, uint64_t size) {
+ 	if (CommandScheduler::InDeferredOperation()) {
+ 		EXIT("unsupported memory unmap from an asynchronous GPU completion, "
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/renderContext.h b/source/core/kyty/graphics/host_gpu/renderer/renderContext.h
+index c0bd1b76bc31d1e952414b7e987644175e177b68..4e187424dbb1b36b6e7b357a826d0b201c656f39 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/renderContext.h
++++ b/source/core/kyty/graphics/host_gpu/renderer/renderContext.h
+@@ -108,6 +108,8 @@ public:
+ 	[[nodiscard]] bool UnmappedSince(uint64_t version, uint64_t vaddr, uint64_t size) const;
+ 	[[nodiscard]] bool PrepareBdaReadRanges(std::span<const GuestRange> ranges);
+ 	void               MapMemory(uint64_t vaddr, uint64_t size);
++	void               MemoryPlacedAnew(uint64_t vaddr, uint64_t size);
++	void               MemoryProtectedAnew(uint64_t vaddr, uint64_t size, bool writable);
+ 	void               UnmapMemory(uint64_t vaddr, uint64_t size);
+ 	void               CacheDmaBases(const ShaderStageRuntime& runtime);
+ 	bool               CacheSelfSizedBuffers(const ShaderStageRuntime& runtime);
+diff --git a/source/core/libs/prx/libSceAgcDriver/KytyShim/src/MemoryBacking.cpp b/source/core/libs/prx/libSceAgcDriver/KytyShim/src/MemoryBacking.cpp
+index 116c84792a4b402bac38bea028a5039294fc0761..9a032595efc07ffe99bf9312eebba9fa3f8ca088 100644
+--- a/source/core/libs/prx/libSceAgcDriver/KytyShim/src/MemoryBacking.cpp
++++ b/source/core/libs/prx/libSceAgcDriver/KytyShim/src/MemoryBacking.cpp
+@@ -469,6 +469,7 @@ std::recursive_mutex& HookMutex() {
+ 
+ Shim::RangeHook g_map_hook = nullptr;
+ Shim::RangeHook g_unmap_hook = nullptr;
++std::atomic<Shim::ProtectionHook> g_protection_hook {nullptr};
+ 
+ bool ValidRange(uint64_t vaddr, uint64_t size) {
+ 	return size != 0 && UINT64_MAX - vaddr >= size;
+@@ -837,6 +838,7 @@ void OnProtectionChange(std::uintptr_t address, std::size_t bytes, int protectio
+ 	}
+ 	Pages().StoreExecutable(address, address + bytes, protection >= 0 && (protection & 0x04) != 0);
+ 	ForgetProbes(address, bytes);
++	if (const auto hook = g_protection_hook.load(std::memory_order_acquire); hook != nullptr && protection > 0) hook(address, bytes, (protection & 0x02) != 0);
+ }
+ 
+ void EnableViewOnce() {
+@@ -973,10 +975,11 @@ bool TryWriteBackedQwords(uint64_t vaddr, const uint64_t* values, uint32_t count
+ 	return true;
+ }
+ 
+-void SetGpuRangeHooks(RangeHook map, RangeHook unmap) {
++void SetGpuRangeHooks(RangeHook map, RangeHook unmap, ProtectionHook protect) {
+ 	std::lock_guard lock(HookMutex());
+ 	g_map_hook = map;
+ 	g_unmap_hook = unmap;
++	g_protection_hook.store(protect, std::memory_order_release);
+ 	if (map != nullptr) Pages().ForEachMappedRun([&](uint64_t start, uint64_t size) { map(start, size); });
+ }
+ 
+diff --git a/source/core/libs/prx/libSceAgcDriver/KytyShim/src/MemoryGpu.cpp b/source/core/libs/prx/libSceAgcDriver/KytyShim/src/MemoryGpu.cpp
+index 45f5b70434a39a83ad13f08935987e12f14ac17c..5443f843a1274e3beddefe9e454ed82c84790c02 100644
+--- a/source/core/libs/prx/libSceAgcDriver/KytyShim/src/MemoryGpu.cpp
++++ b/source/core/libs/prx/libSceAgcDriver/KytyShim/src/MemoryGpu.cpp
+@@ -45,6 +45,12 @@ static void MapGpuRange(uint64_t vaddr, uint64_t size) {
+ 	if (Shim::WatchesSystemWrites()) GuestArena::GuestArenaNoteHostProtection_nid_no_patch(vaddr, size, false);
+ #endif
+ 	g_gpu_resources->MapMemory(vaddr, size);
++	g_gpu_resources->MemoryPlacedAnew(vaddr, size);
++}
++
++static void ProtectGpuRange(uint64_t vaddr, uint64_t size, bool writable) {
++	if (g_gpu_resources == nullptr || !IsGpuAddressRange(vaddr, size)) return;
++	g_gpu_resources->MemoryProtectedAnew(vaddr, size, writable);
+ }
+ 
+ #ifdef _WIN32
+@@ -697,12 +703,12 @@ void InstallGpuResources(Graphics::RenderContext* resources) noexcept {
+ #ifdef _WIN32
+ 	if (resources == nullptr) TheSystemWrites().Stop();
+ #endif
+-	if (resources == nullptr) Shim::SetGpuRangeHooks(nullptr, nullptr);
++	if (resources == nullptr) Shim::SetGpuRangeHooks(nullptr, nullptr, nullptr);
+ 	g_gpu_resources = resources;
+ #ifdef _WIN32
+ 	if (resources != nullptr) TheSystemWrites().Start();
+ #endif
+-	if (resources != nullptr) Shim::SetGpuRangeHooks(&MapGpuRange, &UnmapGpuRange);
++	if (resources != nullptr) Shim::SetGpuRangeHooks(&MapGpuRange, &UnmapGpuRange, &ProtectGpuRange);
+ #if defined(ANYPS5_KYTY)
+ 	if (resources != nullptr && WalkerProbeEnabled()) {
+ 		Graphics::ShaderRecompiler::IR::SetSrtWalkerGuestMemory({&WalkerGuestPage, &WalkerGuestRead});
+diff --git a/source/core/libs/prx/libSceAgcDriver/KytyShim/src/MemoryShim.hpp b/source/core/libs/prx/libSceAgcDriver/KytyShim/src/MemoryShim.hpp
+index 5a4d64d0daeb8ac5c9131ef38b2c8204fcda4a59..6474909b5b8766832d2d81775895d68b27b6edd4 100644
+--- a/source/core/libs/prx/libSceAgcDriver/KytyShim/src/MemoryShim.hpp
++++ b/source/core/libs/prx/libSceAgcDriver/KytyShim/src/MemoryShim.hpp
+@@ -15,7 +15,9 @@ using RangeHook = void (*)(uint64_t vaddr, uint64_t size);
+ [[nodiscard]] bool OverlapsPrivate(uint64_t vaddr, uint64_t size);
+ bool TryWriteBackedRuns(uint64_t vaddr, const void* data, uint64_t size);
+ bool TryWriteBackedQwords(uint64_t vaddr, const uint64_t* values, uint32_t count, uint64_t stride);
+-void SetGpuRangeHooks(RangeHook map, RangeHook unmap);
++using ProtectionHook = void (*)(uint64_t vaddr, uint64_t size, bool writable);
++// protect: the game has changed the protection of memory that stays mapped. writable: it may write there now.
++void SetGpuRangeHooks(RangeHook map, RangeHook unmap, ProtectionHook protect);
+ [[nodiscard]] uint64_t ProbeCalls();
+ void EnableView();
+ #ifdef _WIN32
