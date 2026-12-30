@@ -664,7 +664,8 @@ with mounted_archive(*map(Path, sys.argv[2:])):
             self.assertIn(f"r.DynamicRes.MaxScreenPercentage={most}", lines, (size, gigabytes))
             self.assertIn(f"r.ScreenPercentage={min(75, most)}", lines)
             self.assertIn("r.DynamicRes.MinResolutionChangePeriod=60", lines)
-            self.assertIn(f"r.DynamicRes.MinScreenPercentage={ {1920: 50, 2560: 50, 3440: 45, 3840: 40}[size[0]] }", lines)
+            self.assertIn("r.DynamicRes.MinScreenPercentage=50", lines)
+        self.assertIn("r.Shadow.Virtual.DistantLightMode=0", pc_settings.applied(values, "cvar"))
         values["graphics", "shadows"] = "1"
         values["graphics", "anti_aliasing"] = "fxaa"
         self.assertEqual(pc_settings.applied(values, "group")["sg.ShadowQuality"], "1")
@@ -676,6 +677,29 @@ with mounted_archive(*map(Path, sys.argv[2:])):
         self.assertIn("r.ScreenPercentage=100", pc_settings.resolution(values))
         values["display", "frame_limit"] = "default"
         self.assertEqual(pc_settings.with_defaults(dict(values))["display", "frame_limit"], "default")
+
+    def test_a_choice_wins_even_if_the_profile_already_has_its_line(self):
+        def as_the_engine_reads_it(profile):
+            """The last value of each variable, after the engine's rules for lists in its ini files."""
+            rows, section = [], b""
+            for line in profile.splitlines():
+                if line.startswith(b"["):
+                    section = line
+                elif section == pc_settings.SECTION.encode() and line[1:].startswith(b"CVars="):
+                    row = line.split(b"=", 1)[1]
+                    if line[:1] == b"." or row not in rows:
+                        rows.append(row)
+            return dict(row.split(b"=", 1) for row in rows)
+
+        profile = (pc_settings.SECTION + "\r\n+CVars=r.AntiAliasingMethod=1\r\n+CVars=r.Example=2\r\n\r\n[Another]\r\nKey=1\r\n").encode()
+        values = {(option.section, option.key): option.default for option in pc_settings.OPTIONS}
+        for choice, method in (("default", b"4"), ("fxaa", b"1"), ("taa", b"2")):
+            values["graphics", "anti_aliasing"] = choice
+            result = pc_settings.profile_with(profile, pc_settings.applied(values, "cvar"), [])
+            read = as_the_engine_reads_it(result)
+            self.assertEqual(read[b"r.AntiAliasingMethod"], method, choice)
+            self.assertEqual(read[b"r.Example"], b"2")
+            self.assertTrue(result.endswith(b"[Another]\r\nKey=1\r\n"))
 
     def test_recomplauncher_wrong_input_and_already_built_protocol(self):
         with tempfile.TemporaryDirectory() as folder:

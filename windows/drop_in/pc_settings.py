@@ -64,7 +64,9 @@ OPTIONS = [
     Option("graphics", "detail", "Scene detail", {"ps5": "Like the PS5", "fast": "Fast (no fog or shadows)"},
            {"ps5": {"env": {"KYTY_SMART_TARGET_REFRESH": "4"},  # without it a fifth of the frame rate goes into needless copies
                     "group": {f"sg.{group}Quality": "3" for group in ("Shadow", "GlobalIllumination", "Reflection", "Effects")},
-                    **cvar("r.VolumetricFog.GridPixelSize=10", "Hmq.VolFog.DownsampleShift=1",
+                    # The engine keeps the shadows of a lamp that covers few pixels and leaves out what moves. With fewer lines than
+                    # on a PS5 that hits lamps close by: the character's head then casts no shadow, and the hair shines white.
+                    **cvar("r.VolumetricFog.GridPixelSize=10", "Hmq.VolFog.DownsampleShift=1", "r.Shadow.Virtual.DistantLightMode=0",
                            "Hmq.Reflections.Trace.Ssr.SampleCount=16", "r.AntiAliasingMethod=4", "r.Nanite.MaxPixelsPerEdge=1")}}, default="ps5"),
     Option("graphics", "anti_aliasing", "Anti-aliasing",
            {"default": "Automatic", "fxaa": "FXAA", "taa": "Temporal (TAA)", "tsr": "Temporal super resolution (TSR)", "off": "Off"},
@@ -249,7 +251,8 @@ def profile_with(data, lines, texture_groups):
     start = data.index(SECTION.encode())
     end = data.find(b"\n[", start)
     end = len(data) if end == -1 else end
-    additions = [b"+CVars=" + line.encode("ascii") for line in lines]
+    # "+" adds a line only if the same one is not there yet, so a choice that repeats an earlier line would be lost. "." always adds it.
+    additions = [b".CVars=" + line.encode("ascii") for line in lines]
     return data[:end].rstrip(b"\r\n") + newline + newline.join(additions + texture_groups) + newline + data[end:]
 
 
@@ -317,15 +320,9 @@ def most_percent(size, memory):
     return max(50, min(100, round(100 * (room / (size[0] * size[1])) ** 0.5)))
 
 
-def least_percent(size):
-    """The lowest resolution the game may go down to: half of the width and height, and less on a large screen as long as that
-    leaves a million pixels. At 3440 x 1440 half was a little too much for a steady 60 on an RTX 4070 SUPER."""
-    return max(40, min(50, round(100 * (1e6 / (size[0] * size[1])) ** 0.5)))
-
-
 def resolution(values, size=(1920, 1080), memory=0):
-    """How much of the screen's resolution the game draws. With the PS5 look the game decides that itself, between about half and
-    what the card has memory for, to hold the chosen frame rate. It aims for a tenth less time than a frame may take, because
+    """How much of the screen's resolution the game draws. With the PS5 look the game decides that itself, between half (its own
+    lower limit) and what the card has memory for, to hold the chosen frame rate. It aims for a tenth less time than a frame may take, because
     a cap and a target at the same rate leave nothing for the frames that take a little longer. Every change makes one frame
     longer, so it may raise the resolution once a second at most, and only by 5 percent or more. It still goes down at once."""
     if draws_every_pixel(values):
@@ -333,7 +330,7 @@ def resolution(values, size=(1920, 1080), memory=0):
     limit = values["display", "frame_limit"]
     rate = int(limit) if limit.isdigit() and int(limit) else 60
     most = most_percent(size, memory)
-    return ["r.DynamicRes.OperationMode=2", f"r.DynamicRes.MinScreenPercentage={least_percent(size)}",
+    return ["r.DynamicRes.OperationMode=2", "r.DynamicRes.MinScreenPercentage=50",
             f"r.DynamicRes.MaxScreenPercentage={most}",
             f"r.ScreenPercentage={min(75, most)}", f"r.DynamicRes.FrameTimeBudget={900 / rate:.2f}",
             "r.DynamicRes.MinResolutionChangePeriod=60", "r.DynamicRes.ChangePercentageThreshold=5"]
