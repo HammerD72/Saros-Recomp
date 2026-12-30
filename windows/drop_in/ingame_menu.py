@@ -73,7 +73,7 @@ FLAG_RESTART = 2
 
 TAB_SPECS = [
     ("DISPLAY", "Display", ["mode", "preset", "refresh_rate", "vsync", "frame_limit", "language"]),
-    ("GRAPHICS", "Graphics", ["fov", "anti_aliasing", "texture_filter", "anisotropic", "shadows", "ambient_occlusion"]),
+    ("GRAPHICS", "Graphics", ["fov", "detail", "anti_aliasing", "texture_filter", "anisotropic", "shadows", "ambient_occlusion"]),
     ("EFFECTS", "Effects", ["screen_shake", "motion_blur", "bloom", "depth_of_field", "film_grain", "chromatic_aberration", "vignette", "lens_flare"]),
     ("CONTROLS", "Controls", ["mouse_look", "mouse_sensitivity", "prompts"]),
     ("KEY BINDINGS", "Key bindings", None),
@@ -87,6 +87,7 @@ DESCRIPTIONS = {
     "frame_limit": "Cap the maximum rendered frame rate. Higher limits may also raise the guest flip clock after restart.",
     "language": "Select the default console language for menus, subtitles, and voice dialogue. All 12 bundled voice packs can also be switched under Pause > Settings > Audio.",
     "fov": "Adjust the horizontal gameplay camera field of view in degrees. Slide all the way left for the default game camera.",
+    "detail": "Like the PS5 shows its fog, shadows and light, and draws fewer pixels for a moment when a scene gets heavy. Fast leaves most of that out for a higher frame rate.",
     "anti_aliasing": "Select edge smoothing and temporal upsampling method.",
     "texture_filter": "Override texture magnification and mipmap filtering on world and character surfaces.",
     "anisotropic": "Improve clarity of textures viewed at shallow angles.",

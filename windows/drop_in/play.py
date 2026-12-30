@@ -544,6 +544,9 @@ def run_game(args, source, game, workspace, in_place):
             size = pc_display.display_size(preset, mode)
     low = size == (1280, 720)
     profile = resolve_profile(args.profile or config.get("display", "profile", fallback="auto"), low, runtime)
+    if profile in ("classic", "reduced-detail"):  # these are for speed, or for cards that cannot do more
+        chosen["graphics", "detail"] = "fast"
+    chosen = pc_settings.with_defaults(chosen)
     optimized = profile != "classic"
     overlay = "reduced-detail" if profile == "reduced-detail" else "performance" if optimized else "selectable"
     host_files = runtime["files"].copy()
@@ -740,7 +743,7 @@ def run_game(args, source, game, workspace, in_place):
     try:
         with (workspace / "last-game.log").open("w", encoding="utf-8") as log:
             status = launch(play, "native-upload-scatter", env_overrides=environment, display_mode=mode, low=low, output=log,
-                            disable_native_1440p=not is_reference_01000,
+                            disable_native_1440p=not is_reference_01000 or not pc_settings.draws_every_pixel(chosen),
                             group_overrides=groups, video_overrides=pc_settings.applied(chosen, "video"), size=size)
     finally:
         if closed is not None:

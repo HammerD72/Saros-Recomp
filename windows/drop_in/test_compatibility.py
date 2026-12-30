@@ -643,6 +643,40 @@ with mounted_archive(*map(Path, sys.argv[2:])):
                         self.assertIn((section, key), options, f"Unknown setting {full_key}")
                         self.assertIn(val, options[section, key].choices, f"Unknown value {val} for {full_key}")
 
+    def test_the_ps5_look_is_the_default_and_single_choices_still_count(self):
+        values = {(option.section, option.key): option.default for option in pc_settings.OPTIONS}
+
+        def smoothing():
+            return [line for line in pc_settings.applied(values, "cvar") if line.startswith("r.AntiAliasingMethod=")][-1:]
+
+        self.assertEqual(pc_settings.applied(values, "group"), {
+            "sg.ShadowQuality": "3", "sg.GlobalIlluminationQuality": "3", "sg.ReflectionQuality": "3", "sg.EffectsQuality": "3"})
+        self.assertEqual(smoothing(), ["r.AntiAliasingMethod=4"])
+        self.assertEqual(pc_settings.with_defaults(dict(values))["display", "frame_limit"], "60")
+        for limit, budget in (("0", "15.00"), ("60", "15.00"), ("120", "7.50"), ("30", "30.00")):
+            values["display", "frame_limit"] = limit
+            self.assertEqual(pc_settings.with_defaults(dict(values)), values)
+            self.assertIn("r.DynamicRes.FrameTimeBudget=" + budget, pc_settings.resolution(values))
+        self.assertEqual(pc_settings.applied(values, "env").get("KYTY_SMART_TARGET_REFRESH"), "4")
+        for size, gigabytes, most in (((3440, 1440), 12, 75), ((3440, 1440), 24, 100), ((2560, 1440), 12, 87), ((1920, 1080), 12, 100),
+                                      ((3840, 2160), 12, 58), ((3840, 2160), 6, 50), ((3440, 1440), 0, 100)):
+            lines = pc_settings.resolution(values, size, gigabytes * 2 ** 30)
+            self.assertIn(f"r.DynamicRes.MaxScreenPercentage={most}", lines, (size, gigabytes))
+            self.assertIn(f"r.ScreenPercentage={min(75, most)}", lines)
+            self.assertIn("r.DynamicRes.MinResolutionChangePeriod=60", lines)
+            self.assertIn(f"r.DynamicRes.MinScreenPercentage={ {1920: 50, 2560: 50, 3440: 45, 3840: 40}[size[0]] }", lines)
+        values["graphics", "shadows"] = "1"
+        values["graphics", "anti_aliasing"] = "fxaa"
+        self.assertEqual(pc_settings.applied(values, "group")["sg.ShadowQuality"], "1")
+        self.assertEqual(smoothing(), ["r.AntiAliasingMethod=1"])
+        self.assertFalse(pc_settings.draws_every_pixel(values))
+        values["graphics", "detail"] = "fast"
+        self.assertEqual(pc_settings.applied(values, "group"), {"sg.ShadowQuality": "1"})
+        self.assertTrue(pc_settings.draws_every_pixel(values))
+        self.assertIn("r.ScreenPercentage=100", pc_settings.resolution(values))
+        values["display", "frame_limit"] = "default"
+        self.assertEqual(pc_settings.with_defaults(dict(values))["display", "frame_limit"], "default")
+
     def test_recomplauncher_wrong_input_and_already_built_protocol(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
