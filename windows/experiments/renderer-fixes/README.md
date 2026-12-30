@@ -147,7 +147,7 @@ Patches 16 and 19 close other gaps where old bytes could land on newer ones in g
 
 **One stop with ray tracing, patch 35.** With `r.RayTracing=1` one run ended after half a minute, because a shader ran before the game had filled in the description of one of its buffers.
 
-**A second freeze, not explained.** With ray tracing on, another run of December 27 stopped after 40 seconds. There the GPU itself did not finish its work. It did not come back in 12 runs with ray tracing on December 29, each of them two to four minutes long. RC3's profile has ray tracing off, but the game needs it to get past the prologue, see [#13](https://github.com/HammerD72/Saros-Recomp/pull/13).
+**A second freeze, not explained.** With ray tracing on, another run of December 27 stopped after 40 seconds. There the GPU itself did not finish its work. It did not come back in 17 runs with ray tracing on December 29, one of them 13 minutes long. RC3's profile has ray tracing off, but the game needs it to get past the prologue, see [#13](https://github.com/HammerD72/Saros-Recomp/pull/13).
 
 **A stop of 0.1 to 0.3 seconds, patches 38 and 39.** On the same spot of the test route the game stood still in every run. Above 5.2 GB in use the renderer wrote pictures of 30 to 40 MB back to game memory, up to twenty at once, while the frame waited. It also released about 650 buffers a second and loaded most of them again. With both patches the longest frame of the route went from 124 to 175 ms down to 42 to 51 ms, at 59.8 FPS on average with a cap of 60.
 
