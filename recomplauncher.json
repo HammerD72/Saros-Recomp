@@ -139,7 +139,7 @@
       "group": "Display",
       "in": "settings",
       "choices": [
-        { "label": "Preset (120 FPS)", "set": { "display/frame_limit": "default" } },
+        { "label": "Preset (60 FPS, 120 with Fast scene detail)", "set": { "display/frame_limit": "default" } },
         { "label": "30 FPS", "set": { "display/frame_limit": "30" } },
         { "label": "60 FPS", "set": { "display/frame_limit": "60" } },
         { "label": "90 FPS", "set": { "display/frame_limit": "90" } },
@@ -228,13 +228,26 @@
       "defaults": { "graphics/fov": "default" }
     },
     {
+      "id": "detail",
+      "label": "Scene Detail",
+      "help": "Like the PS5 shows its fog, shadows and light, and draws fewer pixels for a moment when a scene gets heavy. Fast leaves most of that out for a higher frame rate.",
+      "group": "Graphics",
+      "in": "settings",
+      "choices": [
+        { "label": "Like the PS5", "set": { "graphics/detail": "ps5" } },
+        { "label": "Fast", "set": { "graphics/detail": "fast" } }
+      ],
+      "defaults": { "graphics/detail": "ps5" }
+    },
+    {
       "id": "anti_aliasing",
       "label": "Anti-Aliasing",
       "help": "Edge smoothing method.",
       "group": "Graphics",
       "in": "settings",
       "choices": [
-        { "label": "FXAA (Profile Default)", "set": { "graphics/anti_aliasing": "default" } },
+        { "label": "Automatic", "set": { "graphics/anti_aliasing": "default" } },
+        { "label": "FXAA", "set": { "graphics/anti_aliasing": "fxaa" } },
         { "label": "Temporal (TAA)", "set": { "graphics/anti_aliasing": "taa" } },
         { "label": "Temporal Super Resolution (TSR)", "set": { "graphics/anti_aliasing": "tsr" } },
         { "label": "Off", "set": { "graphics/anti_aliasing": "off" } }

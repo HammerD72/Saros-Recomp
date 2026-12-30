@@ -643,6 +643,64 @@ with mounted_archive(*map(Path, sys.argv[2:])):
                         self.assertIn((section, key), options, f"Unknown setting {full_key}")
                         self.assertIn(val, options[section, key].choices, f"Unknown value {val} for {full_key}")
 
+    def test_the_ps5_look_is_the_default_and_single_choices_still_count(self):
+        values = {(option.section, option.key): option.default for option in pc_settings.OPTIONS}
+
+        def smoothing():
+            return [line for line in pc_settings.applied(values, "cvar") if line.startswith("r.AntiAliasingMethod=")][-1:]
+
+        self.assertEqual(pc_settings.applied(values, "group"), {
+            "sg.ShadowQuality": "3", "sg.GlobalIlluminationQuality": "3", "sg.ReflectionQuality": "3", "sg.EffectsQuality": "3"})
+        self.assertEqual(smoothing(), ["r.AntiAliasingMethod=4"])
+        self.assertEqual(pc_settings.with_defaults(dict(values))["display", "frame_limit"], "60")
+        for limit, budget in (("0", "15.00"), ("60", "15.00"), ("120", "7.50"), ("30", "30.00")):
+            values["display", "frame_limit"] = limit
+            self.assertEqual(pc_settings.with_defaults(dict(values)), values)
+            self.assertIn("r.DynamicRes.FrameTimeBudget=" + budget, pc_settings.resolution(values))
+        self.assertEqual(pc_settings.applied(values, "env").get("KYTY_SMART_TARGET_REFRESH"), "4")
+        for size, gigabytes, most in (((3440, 1440), 12, 75), ((3440, 1440), 24, 100), ((2560, 1440), 12, 87), ((1920, 1080), 12, 100),
+                                      ((3840, 2160), 12, 58), ((3840, 2160), 6, 50), ((3440, 1440), 0, 100)):
+            lines = pc_settings.resolution(values, size, gigabytes * 2 ** 30)
+            self.assertIn(f"r.DynamicRes.MaxScreenPercentage={most}", lines, (size, gigabytes))
+            self.assertIn(f"r.ScreenPercentage={min(75, most)}", lines)
+            self.assertIn("r.DynamicRes.MinResolutionChangePeriod=60", lines)
+            self.assertIn("r.DynamicRes.MinScreenPercentage=50", lines)
+        self.assertIn("r.Shadow.Virtual.DistantLightMode=0", pc_settings.applied(values, "cvar"))
+        values["graphics", "shadows"] = "1"
+        values["graphics", "anti_aliasing"] = "fxaa"
+        self.assertEqual(pc_settings.applied(values, "group")["sg.ShadowQuality"], "1")
+        self.assertEqual(smoothing(), ["r.AntiAliasingMethod=1"])
+        self.assertFalse(pc_settings.draws_every_pixel(values))
+        values["graphics", "detail"] = "fast"
+        self.assertEqual(pc_settings.applied(values, "group"), {"sg.ShadowQuality": "1"})
+        self.assertTrue(pc_settings.draws_every_pixel(values))
+        self.assertIn("r.ScreenPercentage=100", pc_settings.resolution(values))
+        values["display", "frame_limit"] = "default"
+        self.assertEqual(pc_settings.with_defaults(dict(values))["display", "frame_limit"], "default")
+
+    def test_a_choice_wins_even_if_the_profile_already_has_its_line(self):
+        def as_the_engine_reads_it(profile):
+            """The last value of each variable, after the engine's rules for lists in its ini files."""
+            rows, section = [], b""
+            for line in profile.splitlines():
+                if line.startswith(b"["):
+                    section = line
+                elif section == pc_settings.SECTION.encode() and line[1:].startswith(b"CVars="):
+                    row = line.split(b"=", 1)[1]
+                    if line[:1] == b"." or row not in rows:
+                        rows.append(row)
+            return dict(row.split(b"=", 1) for row in rows)
+
+        profile = (pc_settings.SECTION + "\r\n+CVars=r.AntiAliasingMethod=1\r\n+CVars=r.Example=2\r\n\r\n[Another]\r\nKey=1\r\n").encode()
+        values = {(option.section, option.key): option.default for option in pc_settings.OPTIONS}
+        for choice, method in (("default", b"4"), ("fxaa", b"1"), ("taa", b"2")):
+            values["graphics", "anti_aliasing"] = choice
+            result = pc_settings.profile_with(profile, pc_settings.applied(values, "cvar"), [])
+            read = as_the_engine_reads_it(result)
+            self.assertEqual(read[b"r.AntiAliasingMethod"], method, choice)
+            self.assertEqual(read[b"r.Example"], b"2")
+            self.assertTrue(result.endswith(b"[Another]\r\nKey=1\r\n"))
+
     def test_recomplauncher_wrong_input_and_already_built_protocol(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)

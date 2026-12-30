@@ -14,6 +14,7 @@ PAK = "pakchunk0-ps5_7_P.pak"
 ENTRY = "Guest/Config/PS5/PS5DeviceProfiles.ini"
 SECTION = "[SarosNativeFXAA DeviceProfile]"
 ON_OFF = {"default": "Game setting", "off": "Off"}
+CARDS = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"
 
 
 class Option:
@@ -57,9 +58,20 @@ OPTIONS = [
     Option("graphics", "texture_filter", "Texture filtering",
            {"default": "Original", "nearest": "Nearest", "bilinear": "Bilinear", "trilinear": "Trilinear"},
            {n: {"filter": n} for n in ("nearest", "bilinear", "trilinear")}),
+    # The performance profiles start four of the game's quality groups at 0 and draw every pixel. The PS5 runs the groups at
+    # 3, draws fewer pixels and scales them up with the game's own smoothing (see resolution). The options below come later
+    # in this list, so a choice there wins.
+    Option("graphics", "detail", "Scene detail", {"ps5": "Like the PS5", "fast": "Fast (no fog or shadows)"},
+           {"ps5": {"env": {"KYTY_SMART_TARGET_REFRESH": "4"},  # without it a fifth of the frame rate goes into needless copies
+                    "group": {f"sg.{group}Quality": "3" for group in ("Shadow", "GlobalIllumination", "Reflection", "Effects")},
+                    # The engine keeps the shadows of a lamp that covers few pixels and leaves out what moves. With fewer lines than
+                    # on a PS5 that hits lamps close by: the character's head then casts no shadow, and the hair shines white.
+                    **cvar("r.VolumetricFog.GridPixelSize=10", "Hmq.VolFog.DownsampleShift=1", "r.Shadow.Virtual.DistantLightMode=0",
+                           "Hmq.Reflections.Trace.Ssr.SampleCount=16", "r.AntiAliasingMethod=4", "r.Nanite.MaxPixelsPerEdge=1")}}, default="ps5"),
     Option("graphics", "anti_aliasing", "Anti-aliasing",
-           {"default": "FXAA (profile default)", "taa": "Temporal (TAA)", "tsr": "Temporal super resolution (TSR)", "off": "Off"},
-           {"taa": cvar("r.AntiAliasingMethod=2"), "tsr": cvar("r.AntiAliasingMethod=4"), "off": cvar("r.AntiAliasingMethod=0")}),
+           {"default": "Automatic", "fxaa": "FXAA", "taa": "Temporal (TAA)", "tsr": "Temporal super resolution (TSR)", "off": "Off"},
+           {"fxaa": cvar("r.AntiAliasingMethod=1"), "taa": cvar("r.AntiAliasingMethod=2"), "tsr": cvar("r.AntiAliasingMethod=4"),
+            "off": cvar("r.AntiAliasingMethod=0")}),
     Option("graphics", "shadows", "Shadow quality",
            {"default": "Profile default", "0": "Low", "1": "Medium", "2": "High", "3": "Highest"},
            {level: {"group": {"sg.ShadowQuality": level}} for level in "0123"}),
@@ -239,7 +251,8 @@ def profile_with(data, lines, texture_groups):
     start = data.index(SECTION.encode())
     end = data.find(b"\n[", start)
     end = len(data) if end == -1 else end
-    additions = [b"+CVars=" + line.encode("ascii") for line in lines]
+    # "+" adds a line only if the same one is not there yet, so a choice that repeats an earlier line would be lost. "." always adds it.
+    additions = [b".CVars=" + line.encode("ascii") for line in lines]
     return data[:end].rstrip(b"\r\n") + newline + newline.join(additions + texture_groups) + newline + data[end:]
 
 
@@ -267,6 +280,62 @@ def high_vblank(limit, size):
     return limit if limit != "default" and int(limit) > preset_hz else None
 
 
+def draws_every_pixel(values):
+    return values["graphics", "detail"] != "ps5"
+
+
+def with_defaults(values):
+    """The preset runs at up to 120 FPS. The PS5 look costs more, so its preset is a steady 60."""
+    if not draws_every_pixel(values) and values["display", "frame_limit"] == "default":
+        values["display", "frame_limit"] = "60"
+    return values
+
+
+def card_memory():
+    """Bytes of memory on the largest graphics card, or 0 where Windows does not tell."""
+    most = 0
+    try:
+        import winreg
+        cards = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, CARDS)
+    except (ImportError, OSError):
+        return 0
+    with cards:
+        for index in range(winreg.QueryInfoKey(cards)[0]):
+            try:
+                with winreg.OpenKey(cards, winreg.EnumKey(cards, index)) as card:
+                    size = winreg.QueryValueEx(card, "HardwareInformation.qwMemorySize")[0]
+            except OSError:
+                continue
+            most = max(most, size if isinstance(size, int) else int.from_bytes(size, "little"))
+    return most
+
+
+def most_percent(size, memory):
+    """The game makes all its pictures as large as the highest resolution it may choose, also when it draws less. When they do
+    not fit, the frame rate falls to a tenth and stays low for a while. Measured: with 12 GB there is room for 75 percent of
+    3440 x 1440. About 4 GB go to other things."""
+    if not memory:
+        return 100
+    room = 2.8e6 * max(memory / 2 ** 30 - 4, 1) / 8
+    return max(50, min(100, round(100 * (room / (size[0] * size[1])) ** 0.5)))
+
+
+def resolution(values, size=(1920, 1080), memory=0):
+    """How much of the screen's resolution the game draws. With the PS5 look the game decides that itself, between half (its own
+    lower limit) and what the card has memory for, to hold the chosen frame rate. It aims for a tenth less time than a frame may take, because
+    a cap and a target at the same rate leave nothing for the frames that take a little longer. Every change makes one frame
+    longer, so it may raise the resolution once a second at most, and only by 5 percent or more. It still goes down at once."""
+    if draws_every_pixel(values):
+        return ["r.DynamicRes.MinScreenPercentage=100", "r.DynamicRes.MaxScreenPercentage=100", "r.ScreenPercentage=100"]
+    limit = values["display", "frame_limit"]
+    rate = int(limit) if limit.isdigit() and int(limit) else 60
+    most = most_percent(size, memory)
+    return ["r.DynamicRes.OperationMode=2", "r.DynamicRes.MinScreenPercentage=50",
+            f"r.DynamicRes.MaxScreenPercentage={most}",
+            f"r.ScreenPercentage={min(75, most)}", f"r.DynamicRes.FrameTimeBudget={900 / rate:.2f}",
+            "r.DynamicRes.MinResolutionChangePeriod=60", "r.DynamicRes.ChangePercentageThreshold=5"]
+
+
 def build_pak(repak, original, profile_pak, destination, values, controls, keyboard, size):
     """Pack only locally derived overrides; keep the original game archive read-only."""
     def get(pak, entry):
@@ -274,8 +343,7 @@ def build_pak(repak, original, profile_pak, destination, values, controls, keybo
     mode = values["graphics", "texture_filter"]
     groups = filter_groups(get(original, "Guest/Config/DefaultDeviceProfiles.ini"), mode) if mode != "default" else []
     lines = applied(values, "cvar")
-    lines += ["r.SetRes=%dx%df" % size, "r.DynamicRes.MinScreenPercentage=100",
-              "r.DynamicRes.MaxScreenPercentage=100", "r.ScreenPercentage=100", "r.FidelityFX.FI.Enabled=0"]
+    lines += ["r.SetRes=%dx%df" % size, *resolution(values, size, card_memory()), "r.FidelityFX.FI.Enabled=0"]
     if high_vblank(values["display", "frame_limit"], size):
         lines += ["rhi.EnableConsole120Fps=1", "rhi.SyncInterval=0"]
     entries = {ENTRY: profile_with(get(profile_pak, ENTRY), lines, groups)}
