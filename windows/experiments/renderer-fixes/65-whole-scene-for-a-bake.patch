@@ -1,0 +1,223 @@
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/rayTracing.h b/source/core/kyty/graphics/host_gpu/renderer/rayTracing.h
+index 4e020f0f2a9eb77b4b7dffb43f158cb015f7a40b..a6062fe8a02d8c450fb41d0c978ebfdfd5938fbd 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/rayTracing.h
++++ b/source/core/kyty/graphics/host_gpu/renderer/rayTracing.h
+@@ -9,6 +9,7 @@
+ 
+ #include <array>
+ #include <atomic>
++#include <chrono>
+ #include <cstdint>
+ #include <deque>
+ #include <functional>
+@@ -166,10 +167,23 @@ public:
+ 		uint32_t missing;
+ 		bool     uncached;
+ 		bool     full;
++		bool     published;  // the walk found a scene at all
++		uint32_t changed;    // shapes whose memory is not what they were built from
++		[[nodiscard]] bool Whole() const noexcept {
++			return published && missing == 0 && !uncached && !full && changed == 0;
++		}
+ 	};
+ 	[[nodiscard]] uint64_t LastPreparation() const noexcept { return m_preparations.load(std::memory_order_acquire); }
+ 	[[nodiscard]] std::optional<PreparationOutcome> Outcome(uint64_t preparation) const;
+ 
++	// The host learns a scene from the walks of the passes themselves: each one reports what it did not know, and the
++	// next ones have it. A picture that is drawn again in every frame forgets that quickly. The result of a light bake
++	// stays, with the light of rays that went through walls the host did not have yet. True for the first pass of a bake
++	// (one of those passes, after a pause): the caller then repeats the walk until nothing is missing.
++	[[nodiscard]] bool BeginsBake(uint64_t shader_hash);
++	static constexpr std::chrono::milliseconds MaxSceneWait {250};
++	static constexpr uint32_t                  MinSceneWalks = 4;
++
+ 	static constexpr uint32_t MaxContexts = 4;
+ 	static constexpr uint64_t EvictFrames = 1800;
+ 
+@@ -406,6 +420,8 @@ private:
+ 	std::vector<uint32_t> m_give_up;
+ 	std::vector<uint64_t> m_announced_walks;
+ 	bool                  m_walks_announced = false;
++	std::chrono::steady_clock::time_point m_last_bake_pass {};
++	std::unordered_set<uint64_t>          m_known_passes;
+ };
+ 
+ }
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/rayTracingSlots.cpp b/source/core/kyty/graphics/host_gpu/renderer/rayTracingSlots.cpp
+index c316a9659a200fdfd85df495c05ab671aeb9cade..46499fa385ea543d5cdf7464951b1718d7e1913a 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/rayTracingSlots.cpp
++++ b/source/core/kyty/graphics/host_gpu/renderer/rayTracingSlots.cpp
+@@ -18,6 +18,7 @@
+ 
+ #include <algorithm>
+ #include <atomic>
++#include <charconv>
+ #include <chrono>
+ #include <cinttypes>
+ #include <cstddef>
+@@ -26,6 +27,7 @@
+ #include <cstring>
+ #include <iterator>
+ #include <string>
++#include <string_view>
+ #include <utility>
+ 
+ namespace Libs::Graphics {
+@@ -930,6 +932,31 @@ void RayTracing::CreateBuffers() {
+ 	m_context_address = m_context_table->BufferDeviceAddress();
+ }
+ 
++bool RayTracing::BeginsBake(uint64_t shader_hash) {
++	// KYTY_RT_WHOLE_SCENE: the passes of a bake as hexadecimal shader hashes with commas between them, 0 for none.
++	// Without it: the capture of Saros' light volumes (HvnGI).
++	static const std::vector<uint64_t> passes = [] {
++		const char*           value = std::getenv("KYTY_RT_WHOLE_SCENE");
++		std::string_view      text  = value == nullptr ? std::string_view {"192d8cd7fb8773d8"} : std::string_view {value};
++		std::vector<uint64_t> list;
++		while (!text.empty()) {
++			const auto part = text.substr(0, text.find(','));
++			uint64_t   hash = 0;
++			std::from_chars(part.data(), part.data() + part.size(), hash, 16);
++			if (hash != 0) {
++				list.push_back(hash);
++			}
++			text.remove_prefix(std::min(part.size() + 1, text.size()));
++		}
++		return list;
++	}();
++	if (!m_enabled || std::ranges::find(passes, shader_hash) == passes.end()) {
++		return false;
++	}
++	const auto now = std::chrono::steady_clock::now();
++	return now - std::exchange(m_last_bake_pass, now) > std::chrono::seconds {1};
++}
++
+ std::optional<RayTracing::PreparationOutcome> RayTracing::Outcome(uint64_t preparation) const {
+ 	std::lock_guard lock(m_outcome_mutex);
+ 	const auto&     entry = m_outcomes[preparation % m_outcomes.size()];
+@@ -1535,6 +1562,9 @@ void RayTracing::Prepare(const CommandRecorder& command, uint64_t user_pointer,
+ 	}
+ 	m_reusable = false;
+ 	g_rt_stats.native.Add();
++	if (m_known_passes.insert(shader_hash).second) {
++		::Log::WriteToConsoleAndLog(fmt::format("[RT] new pass: cs {}, frame {}\n", RtShader(shader_hash), frame));
++	}
+ 	auto& readback = m_readbacks[m_readback_index];
+ 	if (readback.tick != 0) {
+ 		m_scheduler.Wait(readback.tick);
+@@ -1917,7 +1947,8 @@ void RayTracing::ProcessReadback(Readback& readback) {
+ 		m_outcomes[readback.preparation % m_outcomes.size()] = {
+ 		    readback.preparation,
+ 		    {std::max(state.missing_count, state.unknown_blas),
+-		     state.dispatch[1] != 0 && (state.overflow & StateUnmapped) != 0, (state.overflow & StateFull) != 0}};
++		     state.dispatch[1] != 0 && (state.overflow & StateUnmapped) != 0, (state.overflow & StateFull) != 0,
++		     state.dispatch[1] != 0, state.changed_count}};
+ 	}
+ 	std::vector<PendingSlot> pending;
+ 	std::vector<uint32_t>    retry;
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/renderCompute.cpp b/source/core/kyty/graphics/host_gpu/renderer/renderCompute.cpp
+index 2f2f69676d99974c8d15d9298be697819b7228c4..d72ae17f3730c1394ac9b48f9fae54adc51b9c35 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/renderCompute.cpp
++++ b/source/core/kyty/graphics/host_gpu/renderer/renderCompute.cpp
+@@ -523,6 +523,63 @@ static bool PrepareNativeRayTracing(RenderContext& context, const CommandRecorde
+ 	return false;
+ }
+ 
++// The first pass of a light bake: "walk" prepares the pass like any other but does not run it. That shows what the host
++// does not know of the scene yet, and the next one has it (see RayTracing::BeginsBake). The graphics card is waited for
++// in between, which nobody sees: the game keeps the screen black while it bakes.
++constexpr uint32_t WalkOnly = 3;
++
++template <class Walk>
++static void CompleteSceneForBake(RenderContext& context, const ShaderStageRuntime& stage, const Walk& walk) {
++	const auto&            program   = stage.module->info;
++	auto&                  native_rt = *context.GetRayTracing();
++	auto&                  buffers   = context.GetBufferCache();
++	RayTracing::TlasSource source;
++	// The check of predicted words keeps addresses of buffers that the waiting below may free.
++	if (!RayTracing::FindTlasSource(program.info, source) || BufferCache::PredictionGuardOn() ||
++	    !native_rt.BeginsBake(program.shader_hash)) {
++		return;
++	}
++	// Words of the constants that the card itself has written. Each preparation uses the list up, and the pass needs it.
++	const auto gpu_flat_loads = stage.resources->gpu_flat_loads;
++	const auto now            = [] { return std::chrono::steady_clock::now(); };
++	const auto ms             = [](auto time) { return std::chrono::duration_cast<std::chrono::milliseconds>(time).count(); };
++	const auto start          = now();
++	auto       begin          = start;
++	uint32_t   walks          = 0;
++	uint32_t   first          = 0;
++	uint32_t   left           = 0;
++	uint32_t   stuck          = 0;
++	bool       whole          = false;
++	while (!whole && stuck < 4 && (walks < RayTracing::MinSceneWalks || now() - begin < RayTracing::MaxSceneWait)) {
++		const auto before = native_rt.LastPreparation();
++		walk();
++		stage.resources->gpu_flat_loads = gpu_flat_loads;
++		const auto preparation          = native_rt.LastPreparation();
++		if (preparation == before) {
++			return;
++		}
++		// Memory of the scene that has no buffer yet reads as zeros. The walk has noted it; give it buffers now, not at
++		// the end of the frame.
++		const auto known_buffers = buffers.RegisterEpoch();
++		buffers.ProcessFaultBuffer();
++		context.GetCommandScheduler().Finish();
++		const auto outcome     = native_rt.Outcome(preparation);
++		const bool new_buffers = buffers.RegisterEpoch() != known_buffers;
++		const auto open        = outcome ? outcome->missing + outcome->changed : 0u;
++		whole                  = outcome && outcome->Whole() && !new_buffers;
++		if (walks++ == 0) {
++			first = open;
++			begin = now();  // the first one also waits for the pipeline and for everything the card still had to do
++		}
++		stuck = walks > 1 && open >= left && !new_buffers && !(outcome && outcome->full) ? stuck + 1 : 0;
++		left  = open;
++	}
++	::Log::WriteToConsoleAndLog(fmt::format(
++	    "[RT] light bake, cs 0x{:016x}: {} shapes were missing, {} after {} walk(s), {}; first walk {} ms, the others {} ms\n",
++	    program.shader_hash, first, left, walks, whole ? "the scene is complete" : "NOT complete", ms(begin - start),
++	    ms(now() - begin)));
++}
++
+ static bool PrepareIndirectWriteTargets(RenderContext& context, const PreparedBindings& bindings) {
+ 	const auto& program = bindings.runtime->module->info;
+ 	bool        prepared = false;
+@@ -1460,6 +1517,10 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
+ 		}
+ 		const bool counted =
+ 		    PrepareNativeRayTracing(m_context, vk_buffer, cs_regs, bindings, rt_pass == 1, rt_pass != 2 && !fell_back);
++		if (rt_pass == WalkOnly) {
++			ResetBindings();
++			return;
++		}
+ 		if (rt_pass == 1) {
+ 			RtCheck().Before(bindings);
+ 		}
+@@ -1715,6 +1776,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
+ 			return;
+ 		}
+ 	}
++	CompleteSceneForBake(m_context, input_info.stage, [&] { record(input_info, WalkOnly); });
+ 	record(input_info, 0);
+ 	if (sort_start && compute_module->info.shader_hash == SortCountPlan::Shader) {
+ 		std::fprintf(stderr, "[sort-trial] frame=%" PRIu64 " start=%" PRIu64 " end=%" PRIu64
+@@ -2118,6 +2180,10 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
+ 		}
+ 		const bool counted = PrepareNativeRayTracing(m_context, buffer.Handle(), cs_regs, bindings, rt_pass == 1,
+ 		                                             rt_pass != 2 && !fell_back);
++		if (rt_pass == WalkOnly) {
++			ResetBindings();
++			return;
++		}
+ 		if (rt_pass == 1) {
+ 			RtCheck().Before(bindings);
+ 		}
+@@ -2257,6 +2323,7 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
+ 			return;
+ 		}
+ 	}
++	CompleteSceneForBake(m_context, input_info.stage, [&] { record(input_info, WalkOnly); });
+ 	record(input_info, 0);
+ }
+ 

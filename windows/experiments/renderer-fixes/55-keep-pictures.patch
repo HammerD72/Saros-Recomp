@@ -1,0 +1,53 @@
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp b/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp
+index 8d51634815d93bab7449de3d8a07aa1a24eb3de7..1299299d76d0b39b16ed549eace9a9879484cea8 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp
++++ b/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp
+@@ -1861,16 +1861,22 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
+ 			}
+ 			return {merged_id};
+ 		}
++		if (merged_id && binding != BindingType::VideoOut && !requested.IsDepth() && !cached.info.IsDepth() &&
++		    !requested.IsVolume() && !cached.info.IsVolume() && requested.type == cached.info.type && KnowsImagesByWidth() &&
++		    !SameExtent(cached.info, requested)) {
++			return {merged_id}; // Another texture at the same address: nothing of it belongs in the image that was found.
++		}
+ 		if (!merged_id && binding != BindingType::VideoOut && !requested.IsDepth() && !cached.info.IsDepth() &&
+ 		    requested.type == cached.info.type && KnowsImagesByWidth() && !SameExtent(cached.info, requested)) {
+ 			if (speculative || candidate) {
+ 				if (safe_to_delete) {
+-					FreeImage(cached_id);
++					// A picture that only the GPU has stays beside the image of the old description, which is made from memory.
++					if (!cached.HasOwnTexels()) {
++						FreeImage(cached_id);
++					}
+ 					return {};
+ 				}
+-				const bool in_use = (cached.IsGpuModified() && !cached.IsCpuDirty()) || cached.binding.is_target ||
+-				                    cached.binding.shader_write || cached.usage.render_target;
+-				return {.rejected = in_use};
++				return {.rejected = HoldsPicture(cached)};
+ 			}
+ 			if (!requested.IsVolume() && !cached.info.IsVolume() &&
+ 			    ImageViewOps::FormatsCompatible(cached.info.pixel_format, requested.pixel_format)) {
+@@ -5332,7 +5338,9 @@ void TextureCache::InvalidateMemoryFromGPU(uint64_t address, uint64_t size, Buff
+ bool TextureCache::CopyToImage(uint64_t address, uint64_t source, uint64_t size) {
+ 	std::scoped_lock lock {m_lock};
+ 	Common::SmallVector<ImageId, 8> targets;
+-	ForEachImageInRegion(address, size, [&](ImageId id, Image&) { targets.push_back(id); });
++	Common::SmallVector<ImageId, 8> others; // made from memory, like the image of an old description beside the picture
++	ForEachImageInRegion(address, size,
++	                     [&](ImageId id, Image& image) { (image.SafeToDownload() ? targets : others).push_back(id); });
+ 	if (targets.size() != 1) {
+ 		return false;
+ 	}
+@@ -5397,6 +5405,10 @@ bool TextureCache::CopyToImage(uint64_t address, uint64_t source, uint64_t size)
+ 	if (image.overwritten) {
+ 		(void)image.overwritten->Subtract(address, size);
+ 	}
++	for (const auto id: others) {
++		m_slot_images[id].MarkCpuDirty();
++		UntrackImage(id);
++	}
+ 	return true;
+ }
+ 

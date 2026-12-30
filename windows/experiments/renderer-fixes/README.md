@@ -1,8 +1,8 @@
 # Renderer fixes after RC3
 
-Fifty patches for the performance renderer of [PC Kit v0.4.0 RC3](../pc-kit-rc3/README.md). They go after six kinds of reports: walls, characters or other things are missing or flicker, a low or uneven frame rate, the picture stops while the process stays open, the graphics device is lost, textures are missing or wrong, and crashes, most of them while loading. Others take away places where the renderer itself ends the game.
+Seventy-one patches for the performance renderer of [PC Kit v0.4.0 RC3](../pc-kit-rc3/README.md). They go after six kinds of reports: walls, characters or other things are missing or flicker, a low or uneven frame rate, the picture stops while the process stays open, the graphics device is lost, textures are missing or wrong, and crashes, most of them while loading. Others take away places where the renderer itself ends the game.
 
-**Status: built, checked, and tried at the start of the prologue on one PC** (Windows 11, i7-12700K, RTX 4070 SUPER). The series builds with the documented toolchain and passes the renderer's ABI, visibility shader and shader generation checks. On December 27 and 28 it ran the game 160 times, up to 22 minutes long, most of them with the PS5's quality levels and 3 of them with all 50 patches as they are here. What came up is described under [First runs in the game](#first-runs-in-the-game). Later parts of the game, long sessions and AMD cards have not been tried, and only one report is confirmed as gone by the player who made it: the character that vanished for a moment (40).
+**Status: built, checked, and tried at the start of the prologue on one PC** (Windows 11, i7-12700K, RTX 4070 SUPER). **Patches 51 to 71 are new and have hardly been played with.** The series builds with the documented toolchain and passes the renderer's ABI, visibility shader and shader generation checks. On December 27 to 29 the first 50 or fewer of them ran the game about 190 times, up to 22 minutes long, most of the time with the PS5's quality levels. All 71 together ran it 16 times, about two minutes each. What came up is described under [First runs in the game](#first-runs-in-the-game). Later parts of the game, long sessions and AMD cards have not been tried, and only one report is confirmed as gone by the player who made it: the character that vanished for a moment (40).
 
 | Patch | What it changes | Report | Setting for the old way |
 | --- | --- | --- | --- |
@@ -26,11 +26,11 @@ Fifty patches for the performance renderer of [PC Kit v0.4.0 RC3](../pc-kit-rc3/
 | [18](18-metadata-in-unmapped-memory.patch) | A texture whose metadata lies in unmapped memory no longer ends the game | Game closes, "failed to read color metadata" in the log | |
 | [19](19-keep-shared-memory.patch) | Old copies are no longer stored over memory that the game and the GPU share | None known | `KYTY_KEEP_SHARED_MEMORY=0` |
 | [20](20-mark-pages-before-import.patch) | Handing memory to the GPU no longer undoes what the game writes there at that moment | Random crash while loading | `KYTY_IMPORT_PREPARE_WRITES=0` |
-| [21](21-labels-when-the-work-is-done.patch) | The game sees the mark for finished GPU work when the GPU has done that work, not when the renderer has recorded it. **Off until you switch it on**, because it changes the timing of every frame. RC3 has a setting of this name, but its marks still came early | Device lost, wrong pictures | On with `KYTY_LABELS_AT_COMPLETION=1` |
+| [21](21-labels-when-the-work-is-done.patch) | The game sees the mark for finished GPU work when the GPU has done that work, not when the renderer has recorded it. **Off until you switch it on**, because it changes the timing of every frame. RC3 has a setting of this name, but its marks still came early. Only the marks at the end of the pipeline wait. What the game writes with other commands still comes early | Device lost, wrong pictures | On with `KYTY_LABELS_AT_COMPLETION=1` |
 | [22](22-nothing-to-read-back.patch) | Freeing a buffer when video memory runs short no longer ends the game when there is nothing to read back from it | Game closes, "Not implemented (!DownloadBufferMemory" in the log | |
 | [23](23-full-image-heap.patch) | When the renderer's heap for table textures is full, what no longer fits is drawn without it | Game closes, "image heaps exceed" in the log | |
 | [24](24-code-pages-for-the-walkers.patch) | Code that the renderer generates gets memory pages of its own, not pages of the C runtime's heap. In AnyPS5 such a page lost its right to run while a game ran | Random crash | |
-| [25](25-keep-buffers-in-use.patch) | When video memory is short, a buffer that shaders reach only by address is kept while they use it. RC3 freed it after one or two seconds, but it looks for such use only every two to four seconds. The next read then gave zeros | Wrong or missing picture parts for a moment | |
+| [25](25-keep-buffers-in-use.patch) | When video memory is short, a buffer that shaders reach only by address is kept while they use it. RC3 freed it after one or two seconds, but it looks for such use only every two to four seconds. The next read then gave zeros. For the first copy of such a buffer this needs 63 as well | Wrong or missing picture parts for a moment | |
 | [26](26-later-memory-limits.patch) | Video memory counts as short only when little of it is left. Off by itself, 39 switches it on | Stutter on cards with 8 to 12 GB | `KYTY_LATE_MEMORY_LIMITS=0` |
 | [27](27-gpu-results-next-to-writes.patch) | What a shader wrote through an address is no longer lost when the game writes to a page next to it. Only the first such write to a page still can be | Missing or flickering things | `KYTY_SPARE_NOTED_PAGES=0` |
 | [28](28-tell-the-heap-about-copies.patch) | When a copy of a depth, stencil or compressed image is released, shaders no longer go on reading it through the heap for table textures | Device lost, wrong textures | |
@@ -40,13 +40,13 @@ Fifty patches for the performance renderer of [PC Kit v0.4.0 RC3](../pc-kit-rc3/
 | [32](32-clean-up-behind-a-stop.patch) | When `KYTY_FALLBACKS=1` leaves out a shader, what it had taken on the way is given back | None. Only for that setting, see below | |
 | [33](33-look-for-blocks-once.patch) | On NVIDIA cards, large compute shaders are ready much sooner: the slowest one in 0.2 s instead of 9 s. The shaders themselves stay the same | Stutter, or a wait of seconds, when something new appears | |
 | [34](34-give-pages-back-one-by-one.patch) | Memory with GPU results goes back to the game page by page. RC3 could hold back a page for ever because of the page beside it | Picture stops | `KYTY_RELEASE_SINGLE_PAGES=0` |
-| [35](35-buffers-without-a-valid-description.patch) | A shader that reads a buffer whose description the game has not filled in yet gets zeros, instead of ending the game | Game closes, "buffer descriptor has reserved dst_sel" in the log | `KYTY_RESERVED_SELECTOR_READS_ZERO=0` |
+| [35](35-buffers-without-a-valid-description.patch) | A shader that reads a buffer whose description the game has not filled in yet gets zeros for the parts without a source, instead of ending the game | Game closes, "buffer descriptor has reserved dst_sel" in the log | `KYTY_RESERVED_SELECTOR_READS_ZERO=0` |
 | [36](36-never-hang-over-a-page.patch) | If the game asks for the same page over and over and never gets it, the log says what is noted about the page, and the page is given back by force | Picture stops, two threads at full load | `KYTY_BREAK_ENDLESS_FAULTS=0` |
 | [37](37-save-the-journal-when-the-game-stops.patch) | Log: the renderer's record of its memory writes is saved as well when the game stops because one of its own commands is damaged | Game closes while loading, "not a WRITE_DATA packet" in the log | |
 | [38](38-write-pictures-back-without-a-stop.patch) | When graphics memory runs short, large pictures go back to game memory a few at a time and by four threads, instead of up to twenty at once by one | A stop of 0.1 to 0.3 seconds now and then | `KYTY_SHARE_WRITE_BACKS=0`, `KYTY_SPREAD_WRITE_BACKS=0` |
 | [39](39-later-memory-limits.patch) | The later memory limits of 26 are on. RC3 calls a card with 12 GB short of memory from 5.2 GB on, and Saros needs 6 to 9 GB | The same, and data that is thrown out and loaded again all the time | `KYTY_LATE_MEMORY_LIMITS=0` |
 | [40](40-visibility-results-before-their-label.patch) | The results of the GPU's visibility tests are in game memory before the mark that says they are ready. RC3 wrote the mark first, and the game read the counts of older frames | Characters or things vanish for single frames | `KYTY_COUNTERS_BEFORE_LABELS=0` |
-| [41](41-leave-nothing-out-unless-asked.patch) | No compute job is left out while its shader is compiled, unless you ask for it. RC3 leaves out what looks like a particle effect. It took the shaders that unpack the scenery for one too, and effects that make all their particles in their first frame never showed | Walls and other scenery are missing, or come and go with the distance. A laser gate has no lasers. Seen with the shader preparation of #11 only, see below | `KYTY_ASYNC_COMPUTE=3`. With `1` only real particle effects are left out |
+| [41](41-leave-nothing-out-unless-asked.patch) | No compute job is left out while its shader is compiled, unless you ask for it. RC3 leaves out what looks like a particle effect. It took the shaders that unpack the scenery for one too, and effects that make all their particles in their first frame never showed. The price: the first use of a large particle effect waits until its shader is ready | Walls and other scenery are missing, or come and go with the distance. A laser gate has no lasers. Seen with the shader preparation of #11 only, see below | `KYTY_ASYNC_COMPUTE=3`. With `1` less is left out than in RC3, but not only particle effects |
 | [42](42-keep-borderless-borderless.patch) | A borderless window stays a window. Before, the graphics driver could take the whole screen for itself | Black screen when switching to another window | `KYTY_EXCLUSIVE_FULLSCREEN=1` |
 | [43](43-what-the-system-still-writes.patch) | Windows can go on filling memory with a file after the GPU has copied that memory. This is noticed now, and the copy is made again | Wrong scenery or textures after a level was loaded over another one. It happens, but it has not been matched to a report | `KYTY_WATCH_SYSTEM_WRITES=0` |
 | [44](44-measure-commands-apart.patch) | Each thread of the game measures its commands in memory of its own. The game lets all of them use the same 2 KiB, which only the console forgives | Game closes, mostly while loading, "not a WRITE_DATA packet" in the log | `KYTY_MEASURING_MEMORY=0` |
@@ -58,6 +58,39 @@ Fifty patches for the performance renderer of [PC Kit v0.4.0 RC3](../pc-kit-rc3/
 | [50](50-threads-for-draws.patch) | The pipelines of draws are built by threads of their own. Before, they waited behind compute shaders that are compiled ahead | Walls and objects are missing for a moment when an area is seen for the first time | `KYTY_DRAW_PIPELINE_THREADS=0` |
 
 Each setting goes into the kit's `windows/drop_in/performance-environment.json`, next to the other `KYTY_` settings. With them one build can be compared with and without each change.
+
+## Patches 51 to 71: repairs
+
+On December 29 all fifty patches were reviewed from the beginning. Some had gaps, and a few could do more harm than RC3 does, all of it in rare orders of events. Patches 51 and 53 to 64 repair that, and 67 to 71 what a review of these repairs found. 52, 65 and 66 are faults of RC3 that turned up on the way. **Take them only all together, after 01 to 50.** None of them has been matched to something on the screen.
+
+| Patch | What it changes | Repairs | Setting for the old way |
+| --- | --- | --- | --- |
+| [51](51-copies-in-the-heap.patch) | The game no longer ends when it gives back the memory of an image that has a copy in the heap for table textures | 28 | |
+| [52](52-looks-write-nothing.patch) | A look through the table of all textures no longer writes into memory that has long been something else. RC3 marked old image metadata as cleared there: up to 22 MB in ten seconds on a walk through the first hall, all of it in buffers of the game | RC3 | `KYTY_TABLE_LOOKS_WRITE=1` |
+| [53](53-heap-keeps-images.patch) | A replaced image also stays alive until the GPU has finished with it when draws reach it through the heap for table textures | 06 | |
+| [54](54-loaded-images-hold-nothing-back.patch) | An image that was loaded from memory in full no longer counts as drawn by the GPU, so it no longer keeps out the texture that has its memory now | 02 | |
+| [55](55-keep-pictures.patch) | A picture that only the GPU has is not freed for an old table entry of another width, and never merged with it | 45 | |
+| [56](56-spare-what-was-drawn.patch) | File data that comes late no longer makes the renderer load an image again that the GPU has drawn into since | 43 | |
+| [57](57-never-look-at-returned-memory.patch) | The watch for late file data never looks at memory that the game has given back. That could end the game. It also finds more of that data before it is used | 43 | |
+| [58](58-spare-shader-results.patch) | Storing a picture in game memory no longer replaces results that a shader wrote there | 08, 27 | |
+| [59](59-who-has-the-newest-picture.patch) | Better rules for which copy of a picture is the newest. A buffer made for exactly that memory counts, a picture can go and come back more than once, and a target that was stored does not count as thrown away | 07 | |
+| [60](60-steady-limits.patch) | The later memory limits stay where they are on graphics without memory of their own. Before, every GB in use lowered them by one | 26, 39 | |
+| [61](61-reset-marks-on-the-processor.patch) | The time marks for measuring the card's work are reset by the processor. AMD's published driver stops the card for each reset | 46 | |
+| [62](62-room-for-the-table.patch) | The table of shader addresses gets 64 MiB at the start. Before, it grew during play, and on a completely full NVIDIA card that would have ended the game | 49 | |
+| [63](63-use-before-release.patch) | While video memory is short, the renderer looks more often which buffers shaders read by address, and keeps those | 25 | |
+| [64](64-writes-follow-marks.patch) | What the game writes to the address of a mark that still waits comes after that mark | 21, 40 | |
+| [65](65-whole-scene-for-a-bake.patch) | Before the light of an area is baked with ray tracing, the renderer makes sure that it knows the whole scene. Before, the first 4 of 26 passes traced it with holes, and light went through walls there | RC3 | `KYTY_RT_WHOLE_SCENE=0` |
+| [66](66-marks-with-an-interrupt-wait.patch) | A mark that also sends the game an interrupt waits for its turn like all the others | RC3 | |
+| [67](67-watch-slow-reads-to-the-end.patch) | A slow file read is watched until it is complete. Before, the watch could end with the first bytes that came | 43, 57 | |
+| [68](68-small-writes-into-pictures.patch) | When a shader has written over the first bytes of a drawn picture, late file data and small writes there no longer make the renderer load all of it from memory | 56 | |
+| [69](69-last-drawn-is-newest.patch) | When two images share an address, only the one that was drawn last counts as the newest | 55 | |
+| [70](70-load-stored-pictures.patch) | A picture that was stored in game memory is loaded into the buffers over it again, also where the GPU had written something long before | 58 | |
+| [71](71-old-buffers-spare-pictures.patch) | When video memory is very short, an old buffer that goes back to game memory no longer covers a picture that was stored there after it | 59 | |
+
+Two gaps stay. Neither was seen in the game:
+
+- The renderer cannot tell whether a shader wrote into a large buffer or only had it at hand. A picture whose memory lies inside such a buffer can still come back old (59, 70, 71).
+- The first write of a shader through an address can be lost if a picture is stored on the same page in the same frame (58).
 
 ## The ones that fit the reports best
 
@@ -110,11 +143,13 @@ Patches 16 and 19 close other gaps where old bytes could land on newer ones in g
 
 **One stop with ray tracing, patch 35.** With `r.RayTracing=1` one run ended after half a minute, because a shader ran before the game had filled in the description of one of its buffers.
 
-**A second freeze, still open.** With ray tracing on, another run stopped after 40 seconds. There the GPU itself did not finish its work. RC3's profile has ray tracing off. Better leave it off for now.
+**A second freeze, not explained.** With ray tracing on, another run of December 27 stopped after 40 seconds. There the GPU itself did not finish its work. It did not come back in 12 runs with ray tracing on December 29, each of them two to four minutes long. RC3's profile has ray tracing off, but the game needs it to get past the prologue, see [#13](https://github.com/HammerD72/Saros-Recomp/pull/13).
 
 **A stop of 0.1 to 0.3 seconds, patches 38 and 39.** On the same spot of the test route the game stood still in every run. Above 5.2 GB in use the renderer wrote pictures of 30 to 40 MB back to game memory, up to twenty at once, while the frame waited. It also released about 650 buffers a second and loaded most of them again. With both patches the longest frame of the route went from 124 to 175 ms down to 42 to 51 ms, at 59.8 FPS on average with a cap of 60.
 
 **A crash, mostly while loading, patch 44.** Six of these runs ended with "sceAgcWriteDataPatchSetAddressOrOffset: not a WRITE_DATA packet", five while loading and one in play. The game builds some blocks of commands twice. The first time it only wants to know how large they are, and all its threads write that trial into the same 2 KiB of the program's own memory. Nobody reads it, so on the console it does no harm when they write over each other. Here the runtime looks at a command before it puts an address into it, and ends the game when another thread has just put a different one in its place. The record of the last crash, which patch 37 saves, showed exactly that: a sound block of commands on the thread's stack, and that it had just been copied to the shared memory. The renderer has no part in this, so RC3 should have it too. With patch 44 each thread has its own memory. In the first 68 starts with it, two threads were there within the same microsecond 50 times, and none of them crashed.
+
+**All 71 patches.** A build with all of them and the shader preparation of #11 ran 16 times on December 29, with no crash, no freeze and no lost device. In one of these runs the game went on to the first area after the prologue with ray tracing on. The light bake there took about 12 seconds, and the log says that the scene was complete before it began. The laser gates, a long session and a full card have not been tried with this build yet.
 
 **A crash that is no fault of the renderer.** The game crashed in its own code when a test switched `r.VolumetricFog` on while it was running. A normal start does not do that.
 
@@ -129,11 +164,11 @@ Patches 16 and 19 close other gaps where old bytes could land on newer ones in g
 
 3. Run `build.py`, `check.py` and `check_shader.py` as described there, and use the resulting `build/kyty_gpu.prx` as the performance renderer.
 
-If you apply all of them in order, you need not care. For single ones: 01 before 07; 02 and 09 before 13; 03 and 04 before 06; 01, 07 and 08 before 16; 13 before 23; 16 before 17; 04 and 25 before 26; 06 before 28; 19 before 34; 34 before 36; 01, 07, 08 and 16 before 38; 26 before 39; 21 before 40; 05 and 29 before 45; 21 before 46; 04 and 17 before 47; 26 and 42 before 49. Do not use 09 without 45. The others do not depend on each other. 07 needs 01 because it waits for the thread that 01 keeps from getting stuck.
+If you apply all of them in order, you need not care. For single ones: 01 before 07; 02 and 09 before 13; 03 and 04 before 06; 01, 07 and 08 before 16; 13 before 23; 16 before 17; 04 and 25 before 26; 06 before 28; 19 before 34; 34 before 36; 01, 07, 08 and 16 before 38; 26 before 39; 21 before 40; 05 and 29 before 45; 21 before 46; 04 and 17 before 47; 26 and 42 before 49. Do not use 09 without 45. 51 to 71 go on top of all of these, and only all together. The others do not depend on each other. 07 needs 01 because it waits for the thread that 01 keeps from getting stuck.
 
 ## What to send with a report
 
-`last-game.log`. The lines that start with `[freeze]`, `[lost-device]`, `[kyty-table-texture]`, `[kyty-completion]`, `[kyty-metadata]`, `[kyty-write-back]`, `[kyty-image-heap]`, `[kyty-labels]`, `[kyty-buffers]`, `[kyty-memory]`, `[buffer-gc]`, `[endless-fault]`, `[system-writes]`, `[measuring-memory]`, `[card-time]` and `[present]` come from these patches. So do some of the lines that start with `[HACK]` and `[alias-import]`.
+`last-game.log`. The lines that start with `[freeze]`, `[lost-device]`, `[kyty-table-texture]`, `[kyty-completion]`, `[kyty-metadata]`, `[kyty-write-back]`, `[kyty-image-heap]`, `[kyty-labels]`, `[kyty-buffers]`, `[kyty-memory]`, `[buffer-gc]`, `[endless-fault]`, `[system-writes]`, `[measuring-memory]`, `[card-time]` and `[present]` come from these patches. So do some of the lines that start with `[HACK]`, `[alias-import]` and `[RT]`.
 
 ## A setting to try without these patches
 

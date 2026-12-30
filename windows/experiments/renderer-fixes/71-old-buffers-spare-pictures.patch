@@ -1,0 +1,106 @@
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.cpp b/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.cpp
+index 3dce853a676f928345368fa83500d4d337720e97..5c42e2dc76f621fac095d289c76fdb3085d051bb 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.cpp
++++ b/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.cpp
+@@ -8137,6 +8137,30 @@ void BufferCache::ReportGarbageCollection() {
+ 	m_gc_report.rounds++;
+ }
+ 
++// Before the buffer goes back to guest memory whole: what it has from before a picture that was stored there must not go over
++// that picture. Only the bytes of the picture are left out, and only where the buffer is surely older than its last draw.
++void BufferCache::LeaveToStoredPictures(const Buffer& buffer) {
++	std::vector<std::pair<uint64_t, uint64_t>> older;
++	for (const auto& picture: m_texture_cache.WrittenBackIn(buffer.CpuAddress(), buffer.Size())) {
++		const auto begin = std::max(picture.range.address, buffer.CpuAddress());
++		const auto end   = std::min(picture.range.End(), buffer.CpuAddress() + buffer.Size());
++		m_gpu_modified_ranges.ForEachInRange(begin, end - begin, [&](uint64_t first, uint64_t last) {
++			const bool pending = std::ranges::any_of(m_pending_writes, [&](const auto& write) {
++				return write.first < last && first < write.first + write.second;
++			});
++			// A part that is not known in full counts as written just now (WriteTicks::Latest).
++			if (!pending && m_write_ticks.Latest(first, last) < picture.drawn) {
++				older.emplace_back(first, last - first);
++			}
++		});
++	}
++	for (const auto& [address, bytes]: older) {
++		if (m_gpu_modified_ranges.Subtract(address, bytes)) {
++			NoteGpuModifiedChange(address, bytes, false);
++		}
++	}
++}
++
+ void BufferCache::RunGarbageCollector() {
+ 	DrainSelfReleasedHostRanges();
+ 	ProcessAliasWork();
+@@ -8187,6 +8211,7 @@ void BufferCache::RunGarbageCollector() {
+ 		if (dirty) {
+ 			// False: nothing to read back. A page can still count as written by the GPU after a label or another small
+ 			// write of the command processor has taken the place of its last such byte (WriteAroundGpuWrites).
++			LeaveToStoredPictures(buffer);
+ 			(void)DownloadBufferMemory<true>(buffer, buffer.CpuAddress(), buffer.Size());
+ 			dirty_buffers.push_back(id);
+ 		} else {
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.h b/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.h
+index f99dd238dd78a29a710a2445684c0f19f551e3b4..5bbb0455c1c3f461f75b4fa89e9e66e600dbe259 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.h
++++ b/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.h
+@@ -477,6 +477,7 @@ private:
+ 	uint64_t m_protect_jobs = 0;
+ 	[[nodiscard]] bool DownloadOnReadbackQueue(Buffer& buffer, std::span<const vk::BufferCopy> copies,
+ 	                                           uint64_t total_size);
++	void LeaveToStoredPictures(const Buffer& buffer);
+ 	void CollectDownloadCopies(const Buffer& buffer, uint64_t vaddr, uint64_t size,
+ 	                           std::vector<vk::BufferCopy>& copies, uint64_t& total_size);
+ 	struct ReadbackTicket;
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp b/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp
+index ef3310f809452c14c21bae4e097bbeead2314f55..a084b4400bc6cb43c501d953a006d2e9370fe15a 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp
++++ b/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp
+@@ -5053,7 +5053,7 @@ bool TextureCache::DownloadImageMemory(ImageId id) {
+ 	m_scheduler.Current().Handle().pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
+ 	                                               vk::PipelineStageFlagBits::eHost, {}, 0, nullptr,
+ 	                                               1, &barrier, 0, nullptr);
+-	auto pending = std::make_shared<PendingWriteBack>(WriteBack {range, m_scheduler.CurrentTick()});
++	auto pending = std::make_shared<PendingWriteBack>(WriteBack {range, m_scheduler.CurrentTick(), image.drawn_tick});
+ 	if (image.overwritten) {
+ 		image.overwritten->ForEachInRange(range.address, range.size, [&](uint64_t begin, uint64_t end) {
+ 			(void)pending->newer.Add(begin, end - begin);
+@@ -5231,6 +5231,17 @@ std::optional<uint64_t> TextureCache::FindWrittenBack(const GuestRange& range) {
+ 	return record->tick;
+ }
+ 
++std::vector<TextureCache::WriteBack> TextureCache::WrittenBackIn(uint64_t address, uint64_t size) {
++	std::vector<WriteBack> found;
++	if (m_has_written_back.load(std::memory_order_acquire)) {
++		std::scoped_lock lock {m_lock};
++		std::ranges::copy_if(m_written_back, std::back_inserter(found), [&](const WriteBack& record) {
++			return record.range.address < address + size && address < record.range.End();
++		});
++	}
++	return found;
++}
++
+ bool TextureCache::IsStoredPicture(uint64_t address, uint64_t size, uint64_t written) {
+ 	if (!m_has_written_back.load(std::memory_order_acquire)) {
+ 		return false;
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.h b/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.h
+index aac20454c64c278a391379d24192e8f314d218c2..48c174808a188033e5afe70c95187c3847282b63 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.h
++++ b/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.h
+@@ -278,6 +278,7 @@ private:
+ 	struct WriteBack {
+ 		GuestRange range;
+ 		uint64_t   tick;
++		uint64_t   drawn;          // when the GPU last wrote the picture
+ 		bool       loaded = false; // an image has been loaded by this record
+ 		bool       operator==(const WriteBack&) const = default;
+ 	};
+@@ -573,6 +574,7 @@ private:
+ 	static void NoteOverwritten(Image& image, uint64_t address, uint64_t size, BufferModSource source);
+ 	void                    ForgetWrittenBack(uint64_t address, uint64_t size, bool covered_ok);
+ 	std::optional<uint64_t> FindWrittenBack(const GuestRange& range);
++	std::vector<WriteBack>  WrittenBackIn(uint64_t address, uint64_t size);
+ 	std::unordered_set<uint64_t>                      m_readback_consumers;
+ 	std::atomic<uint32_t>                             m_lazy_images {0};
+ 	struct FloatingImage {

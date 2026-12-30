@@ -1,0 +1,458 @@
+diff --git a/source/core/kyty/graphics/guest_gpu/graphicsRun.cpp b/source/core/kyty/graphics/guest_gpu/graphicsRun.cpp
+index 4d806ee9d8d3afb3068aea804d1a9c703a5e535c..d0024a10c6f340aec49f258e84bfedecea161c11 100644
+--- a/source/core/kyty/graphics/guest_gpu/graphicsRun.cpp
++++ b/source/core/kyty/graphics/guest_gpu/graphicsRun.cpp
+@@ -1461,6 +1461,9 @@ void GuestGpu::ExecutionThread() {
+ 				m_renderer.GetRenderExecutor().SortChainReport();
+ 			}
+ 		}
++		if (operation->submission_start || operation->after_wait) {
++			LibKernel::Memory::LookAtSystemWrites();
++		}
+ 		if (sort_replaced) {
+ 			if (operation->submission_start) {
+ 				m_renderer.GetTextureCache().BeginSubmission();
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.h b/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.h
+index c50835c2b9344b72e146d796e2e7c0d0007bf8fd..ccfca5c0c7581ddedb35fa253f6e1ec446023296 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.h
++++ b/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.h
+@@ -333,11 +333,14 @@ public:
+ 		}
+ 		return sum;
+ 	}
+-	void NoteHostWrite(uint64_t vaddr, uint64_t size) {
++	// by_system: written by the system behind the renderer's back, which is no reason to stop sharing that memory with the GPU.
++	void NoteHostWrite(uint64_t vaddr, uint64_t size, bool by_system = false) {
+ 		if (TableSource::tracking.load(std::memory_order_relaxed))
+ 			TableSource::WriteRange(TableSource::Write::HostNotice, vaddr, size);
+ 		m_memory_tracker.NoteHostWrite(vaddr, size);
+-		NoteAliasEmulatorWrite(vaddr, size);
++		if (!by_system) {
++			NoteAliasEmulatorWrite(vaddr, size);
++		}
+ 	}
+ 	[[nodiscard]] bool IsRegionCpuDirty(uint64_t vaddr, uint64_t size) { return m_memory_tracker.IsRegionCpuModified(vaddr, size); }
+ 	[[nodiscard]] BufferId RegisteredBuffer(uint64_t vaddr, uint64_t size) const {
+diff --git a/source/core/libs/prx/libSceAgcDriver/KytyShim/include/kernel/memory.h b/source/core/libs/prx/libSceAgcDriver/KytyShim/include/kernel/memory.h
+index 2b4595d67ce348710052b0c5ea1e131d0af4f34a..a708316cb59b13f995ec3a88dc65d23bbbaefe3a 100644
+--- a/source/core/libs/prx/libSceAgcDriver/KytyShim/include/kernel/memory.h
++++ b/source/core/libs/prx/libSceAgcDriver/KytyShim/include/kernel/memory.h
+@@ -212,6 +212,8 @@ bool                   TryPrepareHostWrite(uint64_t vaddr, uint64_t size);
+ bool                   TryPrepareHostOverwrite(uint64_t vaddr, uint64_t size);
+ bool                   TryPrepareHostImageWrite(uint64_t vaddr, uint64_t size);
+ void                   NoteEmulatorWrite(uint64_t vaddr, uint64_t size);
++// The thread that draws calls this before it takes up new work of the game: file data may have come after the copies of its memory.
++void                   LookAtSystemWrites();
+ inline bool TryReadBackingToHost(uint64_t vaddr, void* data, uint64_t size) { return TryReadBacking(vaddr, data, size); }
+ inline bool TryReadGpuCleanBackingToHost(uint64_t vaddr, void* data, uint64_t size) {
+ 	return TryReadGpuCleanBacking(vaddr, data, size);
+diff --git a/source/core/libs/prx/libSceAgcDriver/KytyShim/src/MemoryGpu.cpp b/source/core/libs/prx/libSceAgcDriver/KytyShim/src/MemoryGpu.cpp
+index 56b2456fab3c42d864d7ecadbb3df4c73b5f0ced..95e88566e7b977846a3aac061b7671a0f0921216 100644
+--- a/source/core/libs/prx/libSceAgcDriver/KytyShim/src/MemoryGpu.cpp
++++ b/source/core/libs/prx/libSceAgcDriver/KytyShim/src/MemoryGpu.cpp
+@@ -11,6 +11,7 @@
+ #include "prx/libc/include/GuestArena.hpp"
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <chrono>
+ #include <cinttypes>
+ #include <condition_variable>
+@@ -20,6 +21,7 @@
+ #include <mutex>
+ #include <string_view>
+ #include <thread>
++#include <unordered_map>
+ #include <utility>
+ #include <vector>
+ 
+@@ -45,8 +47,15 @@ static void MapGpuRange(uint64_t vaddr, uint64_t size) {
+ 	g_gpu_resources->MapMemory(vaddr, size);
+ }
+ 
++#ifdef _WIN32
++static void ForgetSystemWrites(uint64_t vaddr, uint64_t size);
++#endif
++
+ static void UnmapGpuRange(uint64_t vaddr, uint64_t size) {
+ 	Common::WriteJournal::Note(Common::WriteJournal::Unmapped, vaddr, size);
++#ifdef _WIN32
++	ForgetSystemWrites(vaddr, size);
++#endif
+ 	if (g_gpu_resources == nullptr || !IsGpuAddressRange(vaddr, size)) return;
+ 	g_gpu_resources->UnmapMemory(vaddr, size);
+ }
+@@ -73,14 +82,15 @@ void NoteGameFree(uint64_t vaddr, uint64_t size) {
+ 
+ void DropHotReadsBacking(uint64_t, uint64_t) {}
+ 
+-void NoteEmulatorWrite(uint64_t vaddr, uint64_t size) {
++// by_system: the system wrote it, not a thread of the renderer. Memory that the game and the GPU share may stay shared then.
++static void NoteWrite(uint64_t vaddr, uint64_t size, bool by_system) {
+ 	if (Common::WriteJournal::Enabled()) {
+ 		uint64_t value = 0;
+ 		(void)TryReadBacking(vaddr, &value, size < sizeof(value) ? size : sizeof(value));
+ 		Common::WriteJournal::Note(Common::WriteJournal::EmulatorWrite, vaddr, size, value);
+ 	}
+ 	if (g_gpu_resources != nullptr) {
+-		g_gpu_resources->GetBufferCache().NoteHostWrite(vaddr, size);
++		g_gpu_resources->GetBufferCache().NoteHostWrite(vaddr, size, by_system);
+ 		Libs::Graphics::BdaSubmissionSync::NoteEmulatorWrite(vaddr, size);
+ 		g_gpu_resources->GetTextureCache().NoteMetadataWrite(vaddr, size);
+ 		g_gpu_resources->GetStrictWatch().InvalidateMemory(vaddr, size);
+@@ -88,6 +98,10 @@ void NoteEmulatorWrite(uint64_t vaddr, uint64_t size) {
+ 	Graphics::Scout::NoteHostWriteIfOn(vaddr, size);
+ }
+ 
++void NoteEmulatorWrite(uint64_t vaddr, uint64_t size) {
++	NoteWrite(vaddr, size, false);
++}
++
+ bool TryWriteBacking(uint64_t vaddr, const void* data, uint64_t size) {
+ 	if (size >= 4096 && Common::WriteJournal::Enabled()) {
+ 		if (const auto* current = static_cast<const uint8_t*>(FindBackingPointer(vaddr, size)); current != nullptr) {
+@@ -331,6 +345,9 @@ namespace {
+ // The runtime announces such a write when it begins, but not when it ends.  So the memory is looked at again for a while.  When
+ // it has changed on pages that were protected already, the copies of it are given up and made again.
+ //
++// The looks read the game's memory without its knowledge.  So memory that the game gives back is taken off the list before it goes
++// (Unmapped), and every look is done with the list locked.
++//
+ // KYTY_WATCH_SYSTEM_WRITES=0 switches this off.
+ class SystemWrites {
+ public:
+@@ -349,8 +366,10 @@ public:
+ 			std::lock_guard lock(m_mutex);
+ 			m_writes++;
+ 			m_bytes += size;
+-			if (parts.empty() || m_new.size() > MostParts) return;
+-			m_new.insert(m_new.end(), parts.begin(), parts.end());
++			if (m_stopped) return;
++			for (const auto& part: parts) Add(part);
++			if (m_open.empty()) return;
++			m_suspects.fetch_add(static_cast<uint32_t>(parts.size()), std::memory_order_relaxed);
+ 			if (!m_started) {
+ 				m_started = true;
+ 				std::thread([this] { Watch(); }).detach();
+@@ -359,31 +378,126 @@ public:
+ 		m_wake.notify_one();
+ 	}
+ 
++	// The game gives this memory back, and it goes as soon as this returns.  Waits for the watching thread only while that is
++	// giving up copies of the same memory; the thread that draws does this itself, in order.
++	void Unmapped(uint64_t address, uint64_t size) {
++		const auto       end = address + size;
++		std::unique_lock lock(m_mutex);
++		for (size_t i = 0; i < m_open.size();) {
++			if (m_open[i].address < end && address < m_open[i].End()) {
++				Remove(i);
++			} else {
++				i++;
++			}
++		}
++		if (Graphics::GuestGpu::IsGpuThread()) return;
++		m_renewed_all.wait(lock, [&] {
++			return std::ranges::none_of(m_renewing, [&](const Range& range) { return range.first < end && address < range.second; });
++		});
++	}
++
++	// The thread that draws calls this before it takes up what the game has just handed over.  A file is read completely before the
++	// game sends work that uses it.  So where a copy was made before anything had arrived, the bytes are there now.
++	void BeforeWork() {
++		if (m_suspects.load(std::memory_order_relaxed) == 0) return;
++		const auto now = Clock::now();
++		if (now - m_before_work < std::chrono::microseconds(300)) return; // work comes in many small pieces
++		m_before_work = now;
++		std::vector<Range>       renew;
++		Graphics::RenderContext* gpu = nullptr;
++		{
++			std::lock_guard lock(m_mutex);
++			if (m_stopped) return;
++			gpu = g_gpu_resources;
++			for (size_t i = 0; i < m_open.size();) {
++				auto& part = m_open[i];
++				if (Suspect(part, now) && (part.held || Copied(part)) && Examine(part, now, renew)) {
++					Remove(i);
++				} else {
++					i++;
++				}
++			}
++			m_checks++;
++			m_check_time += Clock::now() - now;
++		}
++		for (const auto& [from, to]: renew) gpu->ChangedUnnoticed(from, to - from);
++	}
++
+ 	// Nobody uses the renderer any more once this returns.
+ 	void Stop() {
+ 		std::lock_guard use(m_use);
++		std::lock_guard lock(m_mutex);
+ 		m_stopped = true;
++		m_open.clear();
++		m_places.clear();
++		m_suspects.store(0, std::memory_order_relaxed);
+ 	}
+ 	void Start() {
+-		std::lock_guard use(m_use);
++		std::lock_guard lock(m_mutex);
+ 		m_stopped = false;
+ 	}
+ 
+ private:
+ 	using Clock = std::chrono::steady_clock;
++	using Range = std::pair<uint64_t, uint64_t>; // begin, end
+ 	static constexpr uint64_t PartSize      = 0x10000;
+ 	static constexpr uint64_t GuestPage     = 0x4000;
+-	static constexpr size_t   MostParts     = 1u << 18u;
++	static constexpr size_t   MostParts     = 1u << 14u; // 1 GiB on its way at the same time
++	static constexpr size_t   PartsAtOnce   = 64;        // looked at before the list is free for a moment
+ 	static constexpr uint64_t SmallestWrite = 256; // less is what the runtime itself returns to the game
+ 
+ 	struct Part {
+ 		uint64_t          address = 0, size = 0, sum = 0;
+ 		Clock::time_point since, next, changed, copied;
++		Clock::duration   calm {};        // so long without a change, and the write is over
+ 		bool              filled = false; // it has changed since the write began
+ 		bool              held   = false; // the GPU had a copy when it was last looked at
+ 		uint64_t          epoch  = 0;     // of the faults of the game then
++
++		[[nodiscard]] uint64_t End() const noexcept { return address + size; }
+ 	};
+ 
++	// Nothing has arrived yet.  If the GPU has a copy, it is one of what was there before.  After a quarter of a second the slower
++	// looks have to do: the same bytes may have been read again, and then nothing ever changes.
++	static bool Suspect(const Part& part, Clock::time_point now) {
++		return !part.filled && now - part.since < std::chrono::milliseconds(250);
++	}
++
++	static bool Copied(const Part& part) {
++		uint64_t first = 0, end = 0;
++		return g_gpu_resources->WatchedSpan(part.address, part.size, &first, &end);
++	}
++
++	// An older part inside the new one is over: the announcement of the new write has marked its pages already.
++	void Add(const Part& part) {
++		auto& here = m_places[part.address / PartSize];
++		if (here != 0) {
++			for (size_t i = 0; i < m_open.size();) {
++				if (m_open[i].address >= part.address && m_open[i].End() <= part.End()) {
++					m_open[i] = m_open.back();
++					m_open.pop_back();
++					here--;
++				} else {
++					i++;
++				}
++			}
++		}
++		if (m_open.size() < MostParts) {
++			m_open.push_back(part);
++			here++;
++		} else if (here == 0) {
++			m_places.erase(part.address / PartSize);
++		}
++		m_most = std::max(m_most, m_open.size());
++	}
++
++	void Remove(size_t index) {
++		const auto place = m_places.find(m_open[index].address / PartSize);
++		if (--place->second == 0) m_places.erase(place);
++		m_open[index] = m_open.back();
++		m_open.pop_back();
++	}
++
+ 	// A checksum of a sample of the bytes, read from the memory behind the pages.  False: the game has given them back.
+ 	static bool Look(const Part& part, uint64_t& sum) {
+ 		const auto* bytes = static_cast<const uint8_t*>(FindBackingPointer(part.address, part.size));
+@@ -409,86 +523,134 @@ private:
+ 		return g_gpu_resources->GetBufferCache().CpuDirtyEpoch(part.address, part.size);
+ 	}
+ 
+-	void GiveUpCopies(const Part& part) {
++	void GiveUpCopies(const Part& part, std::vector<Range>& renew) {
+ 		m_renewed++;
+-		NoteEmulatorWrite(part.address, part.size);
+-		g_gpu_resources->ChangedUnnoticed(part.address, part.size);
++		NoteWrite(part.address, part.size, true);
++		renew.emplace_back(part.address, part.End());
+ 	}
+ 
+-	// True when the write is over.
+-	bool LookAgain(Part& part, Clock::time_point now) {
++	// Looks at a part again.  renew: the copies of this memory are to be given up, once the list is free.  True: the write is over.
++	bool Examine(Part& part, Clock::time_point now, std::vector<Range>& renew) {
++		using std::chrono::milliseconds;
++		using std::chrono::seconds;
+ 		const auto epoch = Epoch(part);
+ 		uint64_t   sum   = 0;
+ 		if (!Look(part, sum)) return true;
+-		uint64_t first = 0, end = 0;
+-		bool     copied = g_gpu_resources->WatchedSpan(part.address, part.size, &first, &end);
++		bool copied = Copied(part);
+ 		if (copied && !part.held) part.copied = now;
+ 		if (sum != part.sum) {
++			// A slow disk also takes its time between the first bytes and the last.
++			if (!part.filled) part.calm = std::clamp<Clock::duration>(2 * (now - part.since), milliseconds(100), seconds(2));
+ 			part.sum     = sum;
+ 			part.changed = now;
+ 			part.filled  = true;
+ 			if (copied) {
+ 				// Protected at the last look and now, and no fault of the game in between: nobody has noticed this.
+ 				if (part.held && part.epoch == epoch && Epoch(part) == epoch) m_missed++;
+-				GiveUpCopies(part);
++				GiveUpCopies(part, renew);
+ 				copied = false;
+ 			}
+ 		}
+ 		part.held  = copied;
+ 		part.epoch = Epoch(part);
+-		if (part.filled && now - part.changed > std::chrono::milliseconds(100)) {
++		if (part.filled && now - part.changed > part.calm) {
+ 			// Only a sample was looked at.  A copy from the time of the last change could still lack something.
+-			if (copied && part.copied - part.changed < std::chrono::milliseconds(20)) GiveUpCopies(part);
++			if (copied && part.copied - part.changed < milliseconds(20)) GiveUpCopies(part, renew);
+ 			return true;
+ 		}
++		// A disk that does not answer can take half a minute.  That matters only where the GPU has a copy from before.
+ 		const auto age = now - part.since;
+-		part.next      = now + std::chrono::milliseconds(age < std::chrono::milliseconds(200) ? 4 : age < std::chrono::seconds(1) ? 16 : 64);
+-		return age > std::chrono::seconds(5);
++		const bool early = copied && !part.filled;
++		part.next        = now + (age < milliseconds(200) || (early && age < seconds(5)) ? milliseconds(4)
++		                          : age < seconds(1)                                      ? milliseconds(16)
++		                          : age < seconds(5)                                      ? milliseconds(64)
++		                                                                                  : seconds(1));
++		return age > (copied && m_open.size() < MostParts / 4 ? seconds(60) : seconds(5));
++	}
++
++	// Looks at every part that is due.  Copies are given up without the list being locked: that can wait for the thread that draws,
++	// and that thread needs the list as well (BeforeWork).
++	void LookAtAll() {
++		for (size_t i = 0;;) {
++			std::vector<Range> renew;
++			bool               more = false;
++			{
++				std::lock_guard lock(m_mutex);
++				if (m_stopped) return;
++				const auto now = Clock::now();
++				for (size_t looks = 0; i < m_open.size() && looks < PartsAtOnce;) {
++					if (now >= m_open[i].next) {
++						looks++;
++						if (Examine(m_open[i], now, renew)) {
++							Remove(i);
++							continue;
++						}
++					}
++					i++;
++				}
++				more       = i < m_open.size();
++				m_renewing = renew;
++				if (!more) {
++					const auto suspects = std::ranges::count_if(m_open, [&](const Part& part) { return Suspect(part, now); });
++					m_suspects.store(static_cast<uint32_t>(suspects), std::memory_order_relaxed);
++				}
++			}
++			if (!renew.empty()) {
++				for (const auto& [from, to]: renew) g_gpu_resources->ChangedUnnoticed(from, to - from);
++				{
++					std::lock_guard lock(m_mutex);
++					m_renewing.clear();
++				}
++				m_renewed_all.notify_all();
++			}
++			if (!more) return;
++		}
+ 	}
+ 
+ 	void Watch() {
+-		std::vector<Part> open;
+-		auto              report = Clock::now() + std::chrono::seconds(10);
++		auto report = Clock::now() + std::chrono::seconds(10);
+ 		for (;;) {
+ 			{
+ 				std::unique_lock lock(m_mutex);
+-				if (open.empty()) {
+-					m_wake.wait(lock, [this] { return !m_new.empty(); });
++				if (m_open.empty()) {
++					m_suspects.store(0, std::memory_order_relaxed);
++					m_wake.wait(lock, [this] { return !m_open.empty(); });
+ 				} else {
+ 					m_wake.wait_for(lock, std::chrono::milliseconds(4), [] { return false; });
+ 				}
+-				open.insert(open.end(), m_new.begin(), m_new.end());
+-				m_new.clear();
+ 			}
+-			const auto now = Clock::now();
+ 			{
+ 				std::lock_guard use(m_use);
+-				if (m_stopped || g_gpu_resources == nullptr) {
+-					open.clear();
+-					continue;
+-				}
+-				std::erase_if(open, [&](Part& part) { return now >= part.next && LookAgain(part, now); });
++				LookAtAll();
+ 			}
+-			if (now >= report) {
++			if (const auto now = Clock::now(); now >= report) {
+ 				report = now + std::chrono::seconds(10);
+ 				std::lock_guard lock(m_mutex);
+ 				std::fprintf(stderr,
+ 				             "[system-writes] last 10 s: %" PRIu64 " writes of the system into the game's memory (%" PRIu64
+-				             " MiB); %" PRIu64 " parts were filled after the GPU had copied them, %" PRIu64 " copies made again\n",
++				             " MiB); %" PRIu64 " parts were filled after the GPU had copied them, %" PRIu64
++				             " copies made again; up to %zu parts of 64 KiB watched at once; %" PRIu64 " looks before new work, %.1f ms\n",
+ 				             std::exchange(m_writes, 0), std::exchange(m_bytes, 0) >> 20u, std::exchange(m_missed, 0),
+-				             std::exchange(m_renewed, 0));
++				             std::exchange(m_renewed, 0), std::exchange(m_most, m_open.size()), std::exchange(m_checks, 0),
++				             std::chrono::duration<double, std::milli>(std::exchange(m_check_time, Clock::duration {})).count());
+ 			}
+ 		}
+ 	}
+ 
+-	std::mutex              m_mutex;
++	std::mutex              m_mutex; // for everything below except m_use, never held while copies are given up
+ 	std::condition_variable m_wake;
+-	std::vector<Part>       m_new;
++	std::vector<Part>       m_open;
++	std::unordered_map<uint64_t, uint32_t> m_places; // how many of them lie in which 64 KiB
++	std::vector<Range>      m_renewing; // the watching thread is giving up copies of these
++	std::condition_variable m_renewed_all;
++	std::atomic<uint32_t>   m_suspects {0};
+ 	bool                    m_started = false;
+-	uint64_t                m_writes = 0, m_bytes = 0;
+-	std::mutex              m_use;
+ 	bool                    m_stopped = false;
+-	uint64_t                m_missed = 0, m_renewed = 0;
++	uint64_t                m_writes = 0, m_bytes = 0, m_missed = 0, m_renewed = 0, m_checks = 0;
++	size_t                  m_most = 0;
++	Clock::duration         m_check_time {};
++	Clock::time_point       m_before_work {}; // only for the thread that draws
++	std::mutex              m_use; // held while the watching thread uses the renderer; taken before m_mutex
+ };
+ 
+ // It has a thread that never ends.
+@@ -510,14 +672,24 @@ bool Shim::WatchesSystemWrites() {
+ void Shim::BeginSystemWrite(uint64_t vaddr, uint64_t size) {
+ 	if (g_gpu_resources != nullptr && size != 0 && IsGpuAddressRange(vaddr, size)) TheSystemWrites().Begin(vaddr, size);
+ }
++
++static void ForgetSystemWrites(uint64_t vaddr, uint64_t size) {
++	if (Shim::WatchesSystemWrites()) TheSystemWrites().Unmapped(vaddr, size);
++}
+ #endif
+ 
++void LookAtSystemWrites() {
++#ifdef _WIN32
++	if (Shim::WatchesSystemWrites()) TheSystemWrites().BeforeWork();
++#endif
++}
++
+ void InstallGpuResources(Graphics::RenderContext* resources) noexcept {
+ 	if (resources != nullptr && g_gpu_resources != nullptr) Shim::Fail("KytyShim memory: InstallGpuResources called twice\n");
+-	if (resources == nullptr) Shim::SetGpuRangeHooks(nullptr, nullptr);
+ #ifdef _WIN32
+ 	if (resources == nullptr) TheSystemWrites().Stop();
+ #endif
++	if (resources == nullptr) Shim::SetGpuRangeHooks(nullptr, nullptr);
+ 	g_gpu_resources = resources;
+ #ifdef _WIN32
+ 	if (resources != nullptr) TheSystemWrites().Start();

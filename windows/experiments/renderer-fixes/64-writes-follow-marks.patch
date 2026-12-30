@@ -1,0 +1,154 @@
+diff --git a/source/core/kyty/graphics/guest_gpu/graphicsRun.cpp b/source/core/kyty/graphics/guest_gpu/graphicsRun.cpp
+index d0024a10c6f340aec49f258e84bfedecea161c11..1565d501ec8a581ed99eec4178445569c2051902 100644
+--- a/source/core/kyty/graphics/guest_gpu/graphicsRun.cpp
++++ b/source/core/kyty/graphics/guest_gpu/graphicsRun.cpp
+@@ -91,6 +91,8 @@ static uint32_t LabelsAtCompletion() {
+ 	return mode;
+ }
+ static PendingLabels        g_pending_labels;
++// Labels that wait behind visibility tests in any mode.  Only later writes ask this list: they have to follow the label.
++static PendingLabels        g_labels_behind_tests;
+ static PendingLabels::Found PendingLabelValue(uint64_t address, uint64_t size, void* value);
+ static void                 SettlePendingLabels(CommandScheduler& scheduler, uint64_t address, uint64_t size);
+ #endif
+@@ -3166,7 +3168,7 @@ void CommandProcessor::ExecuteDmaData(bool dst_gds, uint64_t dst_address_or_offs
+                                       uint64_t src_address_or_offset_or_immediate,
+                                       uint32_t num_bytes) {
+ #if defined(ANYPS5_KYTY)
+-	if (g_pending_labels.Any()) {
++	if (g_pending_labels.Any() || g_labels_behind_tests.Any()) {
+ 		const auto     word     = static_cast<uint32_t>(src_address_or_offset_or_immediate & 0xffffffffu);
+ 		const uint32_t words[2] = {word, word};
+ 		if (!dst_gds && QueueBehindLabel(dst_address_or_offset, src_sel == 2 ? words : nullptr, num_bytes)) {
+@@ -5681,6 +5683,18 @@ static void FinishRecordedWork(CommandScheduler& scheduler) {
+ 	g_label_stats.drain_ns.fetch_add(static_cast<uint64_t>(LabelClockNs() - started), std::memory_order_relaxed);
+ }
+ 
++// Copies from the game's memory that their thread has not done yet, and the wait for them.  By a label the game frees that memory.
++static uint64_t OpenHostCopies(CommandScheduler& scheduler) {
++	auto* const copies = scheduler.HostCopies();
++	return copies != nullptr && GuestGpu::IsGpuThread() && !copies->IsIdle() ? copies->Flush() : 0;
++}
++
++static void FinishHostCopies(CommandScheduler& scheduler, uint64_t copies) {
++	if (copies != 0) {
++		scheduler.HostCopies()->WaitForBlocking(copies);
++	}
++}
++
+ static void SettlePendingLabels(CommandScheduler& scheduler, uint64_t address, uint64_t size) {
+ 	if (g_pending_labels.Touches(address, size)) {
+ 		FinishRecordedWork(scheduler);
+@@ -5732,27 +5746,34 @@ bool CommandProcessor::WriteAtCompletion(uint64_t address, uint32_t size, const
+ 	const auto pending = g_pending_labels.Add(address, size, value);
+ 	m_deferred_labels.fetch_add(1, std::memory_order_relaxed);
+ 	s_deferred_labels.fetch_add(1, std::memory_order_relaxed);
+-	GetScheduler().DeferPriorityOperation(
++	auto write =
+ 	    [this, address, issue, pending, size, known = value != nullptr, data = value != nullptr ? *value : uint64_t {0},
+-	     reached = LabelClockNs()] {
++	     copies = OpenHostCopies(GetScheduler()), reached = LabelClockNs()] {
+ 		    namespace History = Common::ReleaseLabelHistory;
++		    FinishHostCopies(GetScheduler(), copies);
+ 		    const uint64_t       written = known ? data : Sync::ReadReferenceClock();
+ 		    const History::Scope publication(issue, History::Path::Deferred, address, &written, size);
+ 		    m_renderer.GetOcclusionQueries().PublishBeforeLabel();
+-		    g_pending_labels.Forget(pending);
++		    g_pending_labels.Storing(pending);
+ 		    m_renderer.WriteFromCompletion(reinterpret_cast<void*>(address), &written, size);
++		    g_pending_labels.Forget(pending);
+ 		    NoteLabelWritten(LabelClockNs() - reached, m_renderer.GetBufferCache().IsRegionGpuModified(address, size));
+ 		    m_deferred_labels.fetch_sub(1, std::memory_order_release);
+ 		    s_deferred_labels.fetch_sub(1, std::memory_order_release);
+-	    },
+-	    address, size);
++	    };
++	if (LabelsAtCompletion() == 0) {
++		// Right behind the label that it follows, not behind all the work recorded since.
++		GetScheduler().DeferPriorityOperationAfter(1, std::move(write), address, size);
++	} else {
++		GetScheduler().DeferPriorityOperation(std::move(write), address, size);
++	}
+ 	return true;
+ }
+ 
+ // A later write to bytes of a label that is not written yet has to follow the label.  True: it is queued behind it.
+ // False: no such label is left, write now.
+ bool CommandProcessor::QueueBehindLabel(uint64_t address, const void* data, uint64_t size) {
+-	if (!g_pending_labels.Touches(address, size)) {
++	if (!g_pending_labels.Touches(address, size) && !g_labels_behind_tests.Touches(address, size)) {
+ 		return false;
+ 	}
+ 	if (data != nullptr && (size == sizeof(uint32_t) || size == sizeof(uint64_t))) {
+@@ -5763,6 +5784,20 @@ bool CommandProcessor::QueueBehindLabel(uint64_t address, const void* data, uint
+ 			return true;
+ 		}
+ 	}
++	if (LabelsAtCompletion() == 0) {
++		// Only until the labels queued so far are written, not until the GPU has done everything.
++		auto&                 scheduler = GetScheduler();
++		const auto            started   = LabelClockNs();
++		std::binary_semaphore written {0};
++		scheduler.DeferPriorityOperationAfter(1, [&written] { written.release(); }, address, size);
++		if (scheduler.IsCurrentTickPinned()) {
++			scheduler.Flush();
++		}
++		written.acquire();
++		g_label_stats.drains.fetch_add(1, std::memory_order_relaxed);
++		g_label_stats.drain_ns.fetch_add(static_cast<uint64_t>(LabelClockNs() - started), std::memory_order_relaxed);
++		return false;
++	}
+ 	FinishRecordedWork(GetScheduler());
+ 	return false;
+ }
+@@ -5940,9 +5975,19 @@ void CommandProcessor::ExecuteReleaseMem(uint32_t data_sel, bool interrupt, void
+ #if defined(ANYPS5_KYTY)
+ 			s_deferred_labels.fetch_add(1, std::memory_order_relaxed);
+ #endif
+-			auto write_deferred = [this, address, data, data_sel, issue] {
+ #if defined(ANYPS5_KYTY)
++			const auto behind = g_labels_behind_tests.Add(vaddr, static_cast<uint32_t>(size), nullptr);
++			// Where the command processor decides by a write that is still to come, it has to know this newer label as well.
++			const auto newer = g_pending_labels.Touches(vaddr, size)
++			                       ? g_pending_labels.Add(vaddr, static_cast<uint32_t>(size), data_sel == 3 ? nullptr : &data)
++			                       : uint64_t {0};
++			const auto copies = OpenHostCopies(GetScheduler());
++#endif
++			auto write_deferred = [=, this] {
++#if defined(ANYPS5_KYTY)
++				FinishHostCopies(GetScheduler(), copies);
+ 				m_renderer.GetOcclusionQueries().PublishBeforeLabel();
++				g_pending_labels.Storing(newer);
+ #endif
+ 				const auto publish = [&](const auto& value) {
+ 					const History::Scope publication(issue, History::Path::Deferred, reinterpret_cast<uint64_t>(address),
+@@ -5956,6 +6001,8 @@ void CommandProcessor::ExecuteReleaseMem(uint32_t data_sel, bool interrupt, void
+ 				}
+ 				m_deferred_labels.fetch_sub(1, std::memory_order_release);
+ #if defined(ANYPS5_KYTY)
++				g_labels_behind_tests.Forget(behind);
++				g_pending_labels.Forget(newer);
+ 				s_deferred_labels.fetch_sub(1, std::memory_order_release);
+ #endif
+ 			};
+diff --git a/source/core/kyty/graphics/guest_gpu/pendingLabels.h b/source/core/kyty/graphics/guest_gpu/pendingLabels.h
+index adca7909db266748876a4e1057c40f922baa1759..154c47436b5af2e70aba0ce81c4099989b2ccd5b 100644
+--- a/source/core/kyty/graphics/guest_gpu/pendingLabels.h
++++ b/source/core/kyty/graphics/guest_gpu/pendingLabels.h
+@@ -24,7 +24,15 @@ public:
+ 	}
+ 
+ 	// Before the label is written.  Once the game has seen a label it may reset it and send a wait for its next value,
+-	// and that wait must not find the old value here.
++	// and that wait must not find the old value here.  Later writes still have to follow the label.
++	void Storing(uint64_t id) {
++		std::lock_guard lock(m_mutex);
++		for (auto& label: m_labels) {
++			label.known = label.known && label.id != id;
++		}
++	}
++
++	// After the label is written.
+ 	void Forget(uint64_t id) {
+ 		std::lock_guard lock(m_mutex);
+ 		std::erase_if(m_labels, [id](const Label& label) { return label.id == id; });

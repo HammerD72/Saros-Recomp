@@ -1,0 +1,228 @@
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.cpp b/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.cpp
+index ae5f6eb4889d6f58a81296a8c7c887dad14cc57e..6bfb1477c2f06b202739561c641abea4a802c943 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.cpp
++++ b/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.cpp
+@@ -997,20 +997,6 @@ void BufferCache::BackTable(uint64_t offset, uint64_t size) {
+ 	                [](bool backed) { return backed; })) {
+ 		return;
+ 	}
+-	const auto submit = [&](const auto& hand_over) {
+-		const auto check = [&](vk::Result result) {
+-			if (result != vk::Result::eSuccess) {
+-				m_scheduler.GetMasterSemaphore().LogFailure(result);
+-				EXIT("BufferCache: the table of shader addresses gets no memory: %s\n", vk::to_string(result).c_str());
+-			}
+-		};
+-		{
+-			Common::LockGuard lock(m_graphics.queue_mutex);
+-			check(hand_over());
+-		}
+-		check(m_graphics.device.waitForFences(1, &table.fence, VK_TRUE, UINT64_MAX));
+-		check(m_graphics.device.resetFences(1, &table.fence));
+-	};
+ 	std::vector<vk::SparseMemoryBind> binds;
+ 	const auto                        first = from / TableBlocksAtOnce * TableBlocksAtOnce;
+ 	const auto last = std::min<uint64_t>((to / TableBlocksAtOnce + 1) * TableBlocksAtOnce, table.backed.size()) - 1;
+@@ -4636,6 +4622,7 @@ void BufferCache::JoinOverlap(BufferId new_id, BufferId overlap_id, bool accumul
+ 		new_buffer.IncreaseStreamScore(overlap.StreamScore() + 1);
+ 	}
+ 	new_buffer.device_address_pinned |= overlap.device_address_pinned;
++	new_buffer.device_address_until = std::max(new_buffer.device_address_until, overlap.device_address_until);
+ 	new_buffer.CopyFrom(m_scheduler.Current(), overlap, 0,
+ 	                    overlap.CpuAddress() - new_buffer.CpuAddress(), overlap.Size());
+ 	NoteWrite(overlap.CpuAddress(), overlap.Size());
+@@ -7108,10 +7095,7 @@ void BufferCache::CollectStaleBuffers(uint64_t tick) {
+ 	}
+ 	for (const auto id: stale) {
+ 		const auto& buffer = m_slot_buffers[id];
+-		const auto slot =
+-		    (m_stale_ring_next.fetch_add(1, std::memory_order_relaxed) % StaleRingSize) * 2;
+-		m_stale_ring[slot].store(buffer.CpuAddress(), std::memory_order_relaxed);
+-		m_stale_ring[slot + 1].store(buffer.Size(), std::memory_order_relaxed);
++		NoteReleasedByAge(buffer);
+ 		m_memory_tracker.MarkRegionAsCpuModified(buffer.CpuAddress(), buffer.Size());
+ 		if (m_record_released) {
+ 			m_released_ranges.Add(buffer.CpuAddress(), buffer.Size());
+@@ -7120,6 +7104,14 @@ void BufferCache::CollectStaleBuffers(uint64_t tick) {
+ 	}
+ }
+ 
++// For the log: CacheFaultedMemory reports it when a shader reads there again.
++void BufferCache::NoteReleasedByAge(const Buffer& buffer) {
++	const auto slot =
++	    (m_stale_ring_next.fetch_add(1, std::memory_order_relaxed) % StaleRingSize) * 2;
++	m_stale_ring[slot].store(buffer.CpuAddress(), std::memory_order_relaxed);
++	m_stale_ring[slot + 1].store(buffer.Size(), std::memory_order_relaxed);
++}
++
+ uint64_t BufferCache::DeleteUnmappedBuffers(uint64_t vaddr, uint64_t size) {
+ 	if (size == 0 || UINT64_MAX - vaddr < size) return 0;
+ 	const auto            end = vaddr + size;
+@@ -7226,6 +7218,7 @@ uint64_t BufferCache::SplitUnmappedBuffers(uint64_t vaddr, uint64_t size, FreeBl
+ 			auto&      piece      = m_slot_buffers[ids[i]];
+ 			const auto [from, to] = pieces[i];
+ 			piece.device_address_pinned |= source.device_address_pinned;
++			piece.device_address_until = source.device_address_until;
+ 			SetVulkanObjectNameF(m_graphics.device, piece.Handle(), "Kyty.GameBuffer[guest=0x{:016x} size=0x{:x}]", from,
+ 			                     to - from);
+ 			piece.CopyFrom(m_scheduler.Current(), source, from - begin, 0, to - from);
+@@ -7973,6 +7966,7 @@ bool BufferCache::TryAlias(BufferId id) {
+ 		const auto& old   = m_slot_buffers[id];
+ 		fresh.stream_score          = old.stream_score;
+ 		fresh.device_address_pinned = old.device_address_pinned;
++		fresh.device_address_until  = old.device_address_until;
+ 		SetVulkanObjectNameF(m_graphics.device, fresh.Handle(), "Kyty.GuestMemoryBuffer[guest=0x{:016x} size=0x{:x}]",
+ 		                     address, size);
+ 	}
+@@ -8139,19 +8133,28 @@ void BufferCache::RunGarbageCollector() {
+ 	}
+ 	ReportGarbageCollection();
+ 	if (m_total_used_memory < m_trigger_gc_memory) {
++		m_use_known_tick = 0; // while there is room, the use bits are collected too seldom to go by
++		m_use_scan_tick  = 0; // so when memory becomes short they are collected at once
+ 		return;
+ 	}
+ 
+ 	const bool     aggressive = m_total_used_memory >= m_critical_gc_memory;
+ 	const uint64_t age        = std::min<uint64_t>(aggressive ? 80 : 160, tick);
+ 	const size_t   limit      = aggressive ? 64 : 32;
++	// What shaders have read by address since the use bits were collected is not known yet. So the ages here end at that
++	// round: a buffer that was bound a while ago and is read only by address since then must not count as unused.
++	const uint64_t now = SpirvLoopFuel::BdaUseBits() ? m_use_known_tick : tick;
++	if (now <= age) {
++		return;
++	}
+ 
+ 	std::vector<BufferId> dirty_buffers;
+ 	size_t                retire_count = 0;
+ 	size_t                kept_count   = 0;
+-	m_lru_cache.ForEachItemBelow(tick - age, [&](BufferId id) {
++	m_lru_cache.ForEachItemBelow(now - age, [&](BufferId id) {
+ 		auto& buffer = m_slot_buffers[id];
+-		if (buffer.device_address_pinned && m_lru_cache.TickOf(buffer.lru_id) + PinnedAge > tick) {
++		if ((buffer.device_address_pinned && m_lru_cache.TickOf(buffer.lru_id) + PinnedAge > now) ||
++		    buffer.device_address_until + age > now) {
+ 			kept_count++;
+ 			return false;
+ 		}
+@@ -8176,6 +8179,7 @@ void BufferCache::RunGarbageCollector() {
+ 			}
+ 			m_gc_report.released++;
+ 			m_gc_report.released_bytes += buffer.Size();
++			NoteReleasedByAge(buffer);
+ 			DeleteBuffer(id);
+ 			Common::DebugCounters::Add(Common::DebugCounters::Counter::BufferEvictions);
+ 		}
+@@ -8202,6 +8206,7 @@ void BufferCache::RunGarbageCollector() {
+ 		auto& buffer = m_slot_buffers[id];
+ 		m_gc_report.released++;
+ 		m_gc_report.released_bytes += buffer.Size();
++		NoteReleasedByAge(buffer);
+ 		UnmarkGpuModified(buffer.CpuAddress(), buffer.Size());
+ 		m_memory_tracker.MarkRegionAsCpuModified(buffer.CpuAddress(), buffer.Size());
+ 		if (m_record_released) {
+@@ -8224,14 +8229,26 @@ void BufferCache::ProcessUseBuffer() {
+ 		}
+ 		return;
+ 	}
++	m_use_scan_tick = m_gc_tick;
+ 	m_fault_manager.ProcessUseBuffer([this](std::span<const uint64_t> pages) {
+ 		for (const auto page: pages) {
+ 			const auto* owner = m_page_table.Find(page >> PageTable::kPageBits);
+ 			if (owner != nullptr && *owner) {
+-				TouchBuffer(m_slot_buffers[*owner]);
++				auto& buffer = m_slot_buffers[*owner];
++				TouchBuffer(buffer);
++				// So that collecting more often never shortens the life of a buffer.
++				buffer.device_address_until = m_gc_tick + USE_SCAN_PERIOD;
+ 			}
+ 		}
+ 	});
++	// Runs right after the one above, and also when no page was in use.
++	m_scheduler.DeferHostOperation([this, tick = m_gc_tick] { m_use_known_tick = tick; });
++}
++
++// While memory is short, buffers are released after 80 or 160 rounds without use, long before USE_SCAN_PERIOD has passed.
++bool BufferCache::NeedsUseScan() const noexcept {
++	return SpirvLoopFuel::BdaUseBits() && m_total_used_memory >= m_trigger_gc_memory &&
++	       m_gc_tick - m_use_scan_tick > USE_SCAN_PERIOD_SHORT;
+ }
+ 
+ void BufferCache::NoteGpuWrites(uint64_t vaddr, uint64_t size) {
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.h b/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.h
+index fb890530eb47c1473ae121fb8898702ca58f38b0..207f125e5c25287fedc6296dda5a2e31e169f1fa 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.h
++++ b/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.h
+@@ -98,8 +98,9 @@ public:
+ 	static_assert(HACK_MARK_ORACLE_WAVES < HACK_MARK_DWORDS);
+ 
+ 	// The use bits, which show what shaders read by address, are collected at most once in this many rounds of the
+-	// garbage collector plus one.
+-	static constexpr uint32_t USE_SCAN_PERIOD = 256;
++	// garbage collector plus one. While memory is short they are also collected in between, see NeedsUseScan.
++	static constexpr uint32_t USE_SCAN_PERIOD       = 256;
++	static constexpr uint32_t USE_SCAN_PERIOD_SHORT = 48;
+ 
+ 	static constexpr uint32_t HackMarkEntry(uint64_t shader_hash) {
+ 		return (static_cast<uint32_t>(shader_hash) ^ static_cast<uint32_t>(shader_hash >> 32u)) %
+@@ -279,6 +280,7 @@ public:
+ 	void               PrepareFaultBuffer() { m_fault_manager.PrepareFaultBuffer(); }
+ 	void               ProcessFaultBuffer();
+ 	void               ProcessUseBuffer();
++	[[nodiscard]] bool NeedsUseScan() const noexcept;
+ 	void ProcessWriteBuffer(FaultManager::PagesHandler&& handler) {
+ 		m_fault_manager.ProcessWriteBuffer(std::move(handler));
+ 	}
+@@ -405,6 +407,7 @@ private:
+ 	void DeleteBuffer(BufferId id);
+ 	void DiscardGpuWrites(uint64_t vaddr, uint64_t size);
+ 	void CollectStaleBuffers(uint64_t tick);
++	void NoteReleasedByAge(const Buffer& buffer);
+ 	[[nodiscard]] bool NoImageStartsAt(uint64_t vaddr) const noexcept;
+ 	[[nodiscard]] bool SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t size,
+ 	                                     bool is_written, bool is_texel_buffer);
+@@ -664,7 +667,7 @@ private:
+ 	uint64_t                                          m_largest_color_metadata = 0;
+ 	RangeSet                                          m_released_ranges;
+ 	bool                                              m_record_released = false;
+-	static constexpr size_t                           StaleRingSize = 32;
++	static constexpr size_t                           StaleRingSize = 256; // a few rounds of the collector
+ 	std::array<std::atomic<uint64_t>, StaleRingSize * 2> m_stale_ring {};
+ 	std::atomic<uint32_t>                             m_stale_ring_next {0};
+ 	MemoryTracker                                     m_memory_tracker;
+@@ -962,6 +965,8 @@ private:
+ 	uint64_t m_trigger_gc_memory  = 1ull * 1024 * 1024 * 1024;
+ 	uint64_t m_critical_gc_memory = 2ull * 1024 * 1024 * 1024;
+ 	uint64_t m_gc_tick            = 0;
++	uint64_t m_use_scan_tick      = 0; // round in which the use bits were last collected
++	uint64_t m_use_known_tick     = 0; // the same of the last collection whose result is here; 0: none to go by
+ 	struct GcReport { // KYTY_TEXTURE_GC_LOG=1: what the last 10 s cost
+ 		std::chrono::steady_clock::time_point until {};
+ 		uint64_t                              rounds         = 0;
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/cache/streamBuffer.h b/source/core/kyty/graphics/host_gpu/renderer/cache/streamBuffer.h
+index c26f77033dea61aef0d34253561a31ab1ed64feb..9926519a97bf02783d4ad13ecaaeec762b544c33 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/cache/streamBuffer.h
++++ b/source/core/kyty/graphics/host_gpu/renderer/cache/streamBuffer.h
+@@ -192,6 +192,8 @@ public:
+ 	int    stream_score = 0;
+ 	size_t lru_id       = 0;
+ 	bool device_address_pinned = false;
++	// Shaders were seen to read it by address: up to this round of the collector its age does not count.
++	uint64_t device_address_until = 0;
+ 	// Distinct frames with an upload, for the choice of buffers that become views of guest memory.
+ 	uint32_t upload_frames                = 0;
+ 	uint64_t last_upload_frame            = ~uint64_t {0};
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/renderContext.cpp b/source/core/kyty/graphics/host_gpu/renderer/renderContext.cpp
+index 6f8eb560a91c63316833226d0f3cabb527aa176a..af4498d78405ec25aced08d1b52da24837f02755 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/renderContext.cpp
++++ b/source/core/kyty/graphics/host_gpu/renderer/renderContext.cpp
+@@ -1750,6 +1750,9 @@ void RenderContext::RunGarbageCollector() {
+ 		m_use_scan_countdown = BufferCache::USE_SCAN_PERIOD;
+ 		m_buffer_cache.ProcessUseBuffer();
+ 	}
++	if (m_buffer_cache.NeedsUseScan()) {
++		m_buffer_cache.ProcessUseBuffer();
++	}
+ 	if (m_indirect_write_tables.TakePendingWrites()) {
+ 		m_buffer_cache.ProcessWriteBuffer([this](std::span<const uint64_t> pages) {
+ 			m_indirect_write_tables.NoteWrites(pages);

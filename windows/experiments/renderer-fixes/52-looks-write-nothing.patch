@@ -1,0 +1,330 @@
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.cpp b/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.cpp
+index 3acb5a64801856aea8428d915d7c4e1467b0b9ae..757a1eba02369b2842129f8f31995822a8ef88e2 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.cpp
++++ b/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.cpp
+@@ -5324,7 +5324,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t
+ 				if (m_gpu_modified_ranges.Add(vaddr, size)) {
+ 					NoteGpuModifiedChange(vaddr, size, true);
+ 				}
+-				ForgetColorMetadataChecks(vaddr, size);
++				ForgetColorMetadataChecks(vaddr, size, true);
+ 				NoteWrite(vaddr, size);
+ 				if (EagerReadbackOn()) {
+ 					NoteEagerWrite(vaddr, size);
+@@ -5393,7 +5393,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t
+ 		if (m_gpu_modified_ranges.Add(vaddr, size)) {
+ 			NoteGpuModifiedChange(vaddr, size, true);
+ 		}
+-		ForgetColorMetadataChecks(vaddr, size);
++		ForgetColorMetadataChecks(vaddr, size, true);
+ 		NoteWrite(vaddr, size);
+ 		if (EagerReadbackOn()) {
+ 			NoteEagerWrite(vaddr, size);
+@@ -6580,12 +6580,18 @@ bool BufferCache::IsRegionRegistered(uint64_t vaddr, uint64_t size) {
+ 	return address + m_slot_buffers[id].Size() > vaddr;
+ }
+ 
+-void BufferCache::MarkColorMetadataChecked(uint64_t vaddr, uint64_t size, uint32_t keys) {
++void BufferCache::MarkColorMetadataChecked(uint64_t vaddr, uint64_t size, uint32_t keys, bool left) {
+ 	for (uint32_t slot = 0; slot < m_checked_color_metadata.size(); slot++) {
+ 		if ((keys & (1u << slot)) != 0) {
+ 			m_checked_color_metadata[slot].Add(vaddr, size);
++			if (!left) {
++				m_taken_color_clears[slot].Add(vaddr, size);
++			}
+ 		}
+ 	}
++	if (left) {
++		m_left_color_clears.Add(vaddr, size);
++	}
+ }
+ 
+ bool BufferCache::IsColorMetadataChecked(uint64_t vaddr, uint64_t size, uint32_t keys) const {
+@@ -6597,10 +6603,64 @@ bool BufferCache::IsColorMetadataChecked(uint64_t vaddr, uint64_t size, uint32_t
+ 	return true;
+ }
+ 
+-void BufferCache::ForgetColorMetadataChecks(uint64_t vaddr, uint64_t size) {
++bool BufferCache::AreColorClearsTaken(uint64_t vaddr, uint64_t size, uint32_t keys) const {
++	for (uint32_t slot = 0; slot < m_taken_color_clears.size(); slot++) {
++		if ((keys & (1u << slot)) != 0 && !m_taken_color_clears[slot].Contains(vaddr, size)) {
++			return false;
++		}
++	}
++	return true;
++}
++
++uint32_t BufferCache::LeftColorClears(uint64_t vaddr, uint64_t size) const {
++	uint32_t keys = 0;
++	if (m_left_color_clears.Intersects(vaddr, size)) {
++		for (uint32_t slot = 0; slot < m_checked_color_metadata.size(); slot++) {
++			keys |= m_checked_color_metadata[slot].Contains(vaddr, size) ? 1u << slot : 0u;
++		}
++	}
++	return keys;
++}
++
++void BufferCache::NoteColorMetadata(const GuestRange& metadata) {
++	constexpr size_t MostRanges = 16384;
++	if (m_color_metadata.size() >= MostRanges && !m_color_metadata.contains(metadata.address)) {
++		// Start again. Without these notes the looks do what they always did.
++		m_color_metadata.clear();
++		for (auto& taken: m_taken_color_clears) {
++			taken.Clear();
++		}
++	}
++	auto& size               = m_color_metadata[metadata.address];
++	size                     = std::max(size, metadata.size);
++	m_largest_color_metadata = std::max(m_largest_color_metadata, metadata.size);
++}
++
++bool BufferCache::IsInsideColorMetadata(uint64_t vaddr, uint64_t size) const {
++	for (auto it = m_color_metadata.upper_bound(vaddr); it != m_color_metadata.begin();) {
++		const auto& [address, bytes] = *--it;
++		if (vaddr + size <= address + bytes) {
++			return true;
++		}
++		if (vaddr - address >= m_largest_color_metadata) {
++			break;
++		}
++	}
++	return false;
++}
++
++void BufferCache::ForgetColorMetadataChecks(uint64_t vaddr, uint64_t size, bool given_out) {
+ 	for (auto& checked: m_checked_color_metadata) {
+ 		checked.Subtract(vaddr, size);
+ 	}
++	m_left_color_clears.Subtract(vaddr, size);
++	// The code 0 is among those of every look, so the first set covers the others.
++	if (m_taken_color_clears[0].Intersects(vaddr, size) &&
++	    (!given_out || (size <= m_largest_color_metadata && IsInsideColorMetadata(vaddr, size)))) {
++		for (auto& taken: m_taken_color_clears) {
++			taken.Subtract(vaddr, size);
++		}
++	}
+ 	m_texture_cache.NoteMetadataWrite(vaddr, size);
+ }
+ 
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.h b/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.h
+index 5bed4295884171a09f571669ef2248895b10ea60..c50835c2b9344b72e146d796e2e7c0d0007bf8fd 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.h
++++ b/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.h
+@@ -255,8 +255,16 @@ public:
+ 	}
+ 	[[nodiscard]] bool IsRegionCpuModified(uint64_t vaddr, uint64_t size);
+ 	[[nodiscard]] bool IsRegionGpuModified(uint64_t vaddr, uint64_t size);
+-	void               MarkColorMetadataChecked(uint64_t vaddr, uint64_t size, uint32_t keys);
++	// left: the look has written nothing, so a clear can still be there.
++	void               MarkColorMetadataChecked(uint64_t vaddr, uint64_t size, uint32_t keys, bool left = false);
+ 	[[nodiscard]] bool IsColorMetadataChecked(uint64_t vaddr, uint64_t size, uint32_t keys) const;
++	// Whether a look has taken such clears out of here, and since then only buffers that go on beyond the metadata were given
++	// out over it to be written. A clear that is found now has come with one of those.
++	[[nodiscard]] bool AreColorClearsTaken(uint64_t vaddr, uint64_t size, uint32_t keys) const;
++	// The codes that count as checked here although a look can have left such a clear.
++	[[nodiscard]] uint32_t LeftColorClears(uint64_t vaddr, uint64_t size) const;
++	// The metadata of a whole texture. A buffer within it was made for it.
++	void NoteColorMetadata(const GuestRange& metadata);
+ 	[[nodiscard]] Buffer* GetBufferIfLive(BufferId id) {
+ 		return IsBufferInvalid(id) ? nullptr : &m_slot_buffers[id];
+ 	}
+@@ -404,7 +412,9 @@ private:
+ 	[[nodiscard]] bool SynchronizeBufferFromImage(Buffer& buffer, uint64_t vaddr, uint64_t size);
+ 	template <bool async>
+ 	[[nodiscard]] bool DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t size);
+-	void               ForgetColorMetadataChecks(uint64_t vaddr, uint64_t size);
++	// given_out: a buffer over this memory is given out to be written. Otherwise the game has the memory back.
++	void               ForgetColorMetadataChecks(uint64_t vaddr, uint64_t size, bool given_out = false);
++	[[nodiscard]] bool IsInsideColorMetadata(uint64_t vaddr, uint64_t size) const;
+ 	[[nodiscard]] uint64_t ReadAheadSize(const Buffer& buffer, uint64_t vaddr, uint64_t size,
+ 	                                     bool limit_wait = false) const;
+ 	void ReadMemoryAsync(uint64_t vaddr, uint64_t size, bool is_write, bool guest_fault);
+@@ -639,6 +649,10 @@ private:
+ 	void UnmarkGpuModified(uint64_t vaddr, uint64_t size);
+ 	[[nodiscard]] bool GpuLinesClean(uint64_t vaddr, uint64_t size, bool ever) const noexcept;
+ 	std::array<RangeSet, 16>                          m_checked_color_metadata;
++	std::array<RangeSet, 16>                          m_taken_color_clears; // see AreColorClearsTaken
++	RangeSet                                          m_left_color_clears;  // see LeftColorClears
++	std::map<uint64_t, uint64_t>                      m_color_metadata;     // NoteColorMetadata: address and size
++	uint64_t                                          m_largest_color_metadata = 0;
+ 	RangeSet                                          m_released_ranges;
+ 	bool                                              m_record_released = false;
+ 	static constexpr size_t                           StaleRingSize = 32;
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp b/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp
+index 8cd015ca6d8b155253f3e02b2ecaa052ac3d19fa..33efd1e1af60017167cd0563852d1d48225a81d1 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp
++++ b/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp
+@@ -481,8 +481,12 @@ bool TextureCache::ColorClearSettled(const ImageDesc& desc) {
+ 				keys |= 1u << key;
+ 			}
+ 		}
++		const bool for_table = desc.candidate && desc.type == BindingType::Texture;
+ 		for (uint32_t slice = 0; slice < count; slice++) {
+-			if (!m_buffer_cache.IsColorMetadataChecked(viewed.address + slice_size * slice, mip.size, keys)) {
++			const auto address = viewed.address + slice_size * slice;
++			// A clear that a look for the table has left there is settled for the table only.
++			if (!m_buffer_cache.IsColorMetadataChecked(address, mip.size, keys) ||
++			    (!for_table && m_buffer_cache.LeftColorClears(address, mip.size) != 0)) {
+ 				return false;
+ 			}
+ 		}
+@@ -2789,6 +2793,41 @@ bool TextureCache::UploadImageLayers(Image& image) {
+ 	return true;
+ }
+ 
++// KYTY_TABLE_LOOKS_WRITE=1: a look for the table of all textures always takes a clear out of the metadata, as in RC3, to compare.
++static bool TableLooksWrite() {
++	static const bool on = [] {
++		const char* value = std::getenv("KYTY_TABLE_LOOKS_WRITE");
++		return value != nullptr && value[0] == '1';
++	}();
++	return on;
++}
++
++// A look for the table can have left a clear in metadata that counts as checked (see MaterializeColorClear). The image has that
++// clear already. Any other use of the texture takes it out of the metadata first: as RC3 has it by then, and so that it does not
++// come back over what is drawn now.
++void TextureCache::TakeLeftColorClears(ImageId id, uint64_t address, uint64_t stride, uint64_t size, uint32_t slices) {
++	const auto max_slices = m_graphics.GetPhysicalDeviceProperties().limits.maxFramebufferLayers;
++	for (uint32_t first = 0, count = 1; first < slices; first += count, count = 1) {
++		const auto begin = address + stride * first;
++		const auto keys  = m_buffer_cache.LeftColorClears(begin, size);
++		while (first + count < slices && count < max_slices &&
++		       m_buffer_cache.LeftColorClears(begin + stride * count, size) == keys) {
++			count++;
++		}
++		if (keys == 0) {
++			continue;
++		}
++		std::scoped_lock lock {m_lock};
++		m_slot_images[id].left_clears = 0;
++		const auto bytes              = stride * (count - 1) + size;
++		const auto [buffer, offset]   = m_buffer_cache.ObtainBuffer(begin, bytes, true);
++		(void)m_tiler.CheckColorClear({buffer->Handle(), offset, bytes}, stride, count, keys, true);
++		for (uint32_t slice = 0; slice < count; slice++) {
++			m_buffer_cache.MarkColorMetadataChecked(begin + stride * slice, size, keys);
++		}
++	}
++}
++
+ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
+                                        uint32_t metadata_base_layer) {
+ 	if (desc.info.metadata.kind != ImageMetadataKind::Dcc &&
+@@ -2839,6 +2878,10 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
+ 	                         slice_size * (count - 1) + mip.size};
+ 	const auto run = [&](uint32_t slice) { return viewed.address + slice_size * slice; };
+ 	if (m_buffer_cache.IsRegionGpuModified(viewed.address, viewed.size)) {
++		const bool for_table = desc.candidate && desc.type == BindingType::Texture;
++		if (!for_table) {
++			TakeLeftColorClears(id, viewed.address, slice_size, mip.size, count);
++		}
+ 		std::array<vk::ClearAttachment, TileManager::ColorClearSlots> clears {};
+ 		uint32_t keys = 0;
+ 		for (uint32_t key = 0; key < clears.size(); key++) {
+@@ -2869,13 +2912,26 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
+ 			     native_current)) {
+ 				Common::DebugCounters::Add(Common::DebugCounters::Counter::ColorMetadataChecks);
+ 				InitializeImage(id, RefreshSite::MaterializeClear);
+-				const bool expand = desc.type != BindingType::VideoOut;
++				// The game leaves T#s of textures it has freed in its table. What such a T# calls metadata can be part of a
++				// buffer by now, and zeros in that buffer look like a clear. So a look for the table writes nothing there when a
++				// clear can only have come with a buffer that goes on beyond the metadata. The image gets the clear all the same:
++				// if the texture is in use after all, its next other use takes the clear out of the metadata.
++				bool leaves = for_table && !TableLooksWrite();
++				for (uint32_t slice = 0; slice < count && leaves; slice++) {
++					leaves = m_buffer_cache.AreColorClearsTaken(run(slice), mip.size, keys);
++				}
++				const bool expand = desc.type != BindingType::VideoOut && !leaves;
++				// The next look can find the same clear again then. It must not go over what the GPU has drawn since: a texture
++				// without metadata that has the same place now shares the image.
++				const bool     newer = image.left_clears != 0 && image.write_count != image.left_clears_writes;
++				const uint32_t old   = leaves && newer ? image.left_clears : 0u;
++				m_buffer_cache.NoteColorMetadata(range);
+ 				const auto [buffer, offset] =
+ 				    m_buffer_cache.ObtainBuffer(viewed.address, viewed.size, expand);
+ 				const auto predicates = m_tiler.CheckColorClear(
+ 				    {buffer->Handle(), offset, viewed.size}, slice_size, count, keys, expand);
+-				for (uint32_t slice = 0; slice < count && expand; slice++) {
+-					m_buffer_cache.MarkColorMetadataChecked(run(slice), mip.size, keys);
++				for (uint32_t slice = 0; slice < count && (expand || leaves); slice++) {
++					m_buffer_cache.MarkColorMetadataChecked(run(slice), mip.size, keys, leaves);
+ 				}
+ 				const auto command = m_scheduler.Current().Handle();
+ 				const auto area    = BeginColorRendering(image, view.format, view.base_level,
+@@ -2884,7 +2940,7 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
+ 				for (uint32_t slice = 0; slice < count; slice++) {
+ 					rect.baseArrayLayer = slice;
+ 					for (uint32_t key = 0; key < clears.size(); key++) {
+-						if ((keys & (1u << key)) != 0) {
++						if ((keys & ~old & (1u << key)) != 0) {
+ 							const vk::ConditionalRenderingBeginInfoEXT predicate {
+ 							    .buffer = predicates,
+ 							    .offset = (slice * clears.size() + key) * sizeof(uint32_t)};
+@@ -2895,6 +2951,12 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
+ 					}
+ 				}
+ 				command.endRendering();
++				if (expand || leaves) {
++					image.left_clears = leaves ? keys | old : 0u;
++					if (old == 0) {
++						image.left_clears_writes = image.write_count;
++					}
++				}
+ 				CommitGpuWrite(image);
+ 				return;
+ 			}
+@@ -4727,7 +4789,7 @@ bool BufferCache::SynchronizeBufferFromImage(Buffer& buffer, uint64_t vaddr, uin
+ 	     copy_size != image.info.data.size)) {
+ 		return false;
+ 	}
+-	ForgetColorMetadataChecks(image.info.data.address, copy_size);
++	ForgetColorMetadataChecks(image.info.data.address, copy_size, true);
+ 	InvalidateCopyFeedback(image.info.data.address, copy_size);
+ 	m_texture_cache.DownloadImageIntoBuffer(image, buffer, copy_size, levels);
+ 	return true;
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.h b/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.h
+index 68ef2221093d25b2ae47b79fece55b7cc6b01888..0688df54bf925d9d6b283efbb1c79223ef916252 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.h
++++ b/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.h
+@@ -458,6 +458,8 @@ private:
+ 	void                        NotePlaneChanged(const Image& image);
+ 	void                        MaterializeColorClear(ImageId id, const ImageDesc& desc,
+ 	                                                uint32_t metadata_base_layer);
++	void                        TakeLeftColorClears(ImageId id, uint64_t address, uint64_t stride, uint64_t size,
++	                                              uint32_t slices);
+ 	struct MetadataClear {
+ 		const ImageDesc&          desc;
+ 		vk::ImageSubresourceRange range;
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/image/image.cpp b/source/core/kyty/graphics/host_gpu/renderer/image/image.cpp
+index 460272ba75a0e454544b40804d9d1e23b4f18d2a..c81569062ce8cf2991e1ab4e7c777110270d394d 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/image/image.cpp
++++ b/source/core/kyty/graphics/host_gpu/renderer/image/image.cpp
+@@ -382,7 +382,12 @@ void Image::Upload(std::span<const vk::BufferImageCopy> copies, vk::Buffer buffe
+ 		             SarosCodeRva(__builtin_return_address(0)));
+ 	}
+ 	m_scheduler.EndRendering();
++	// Filling the image from its memory is not what left_clears_writes looks for.
++	const bool same = left_clears_writes == write_count;
+ 	RecordTransfer(m_scheduler, *this, Step::Upload, copies, buffer, offset, size, TransferImageBarriers(*this, Step::Upload));
++	if (same) {
++		left_clears_writes = write_count;
++	}
+ }
+ 
+ void Image::Download(std::span<const vk::BufferImageCopy> copies, vk::Buffer buffer, uint64_t offset,
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/image/image.h b/source/core/kyty/graphics/host_gpu/renderer/image/image.h
+index 8ed704de318b8843cebf452de4a91643432d3b9d..e6d1be53ba5ff0b8c70b143336d937fbbdf8cda0 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/image/image.h
++++ b/source/core/kyty/graphics/host_gpu/renderer/image/image.h
+@@ -357,6 +357,11 @@ public:
+ 	ImageId          depth_id {};
+ 	uint64_t         write_count        = 0;
+ 	uint64_t         candidate_clear_key = 0;
++	// For looks of the table of all textures that leave the metadata alone (TextureCache::MaterializeColorClear): the clear codes
++	// that they knew and put into the image, and write_count after the last one. With another count the GPU has written the image
++	// since.
++	uint32_t         left_clears         = 0;
++	uint64_t         left_clears_writes  = 0;
+ 	bool             is_depth_copy      = false;
+ 	ImageId          depth_copy_source {};
+ 	uint64_t         depth_copy_writes  = UINT64_MAX;

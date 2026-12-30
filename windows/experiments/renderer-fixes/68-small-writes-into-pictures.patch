@@ -1,0 +1,95 @@
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp b/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp
+index 94a408d0a92c3dd75aaff0130380e2777255468d..b2b30d32aad3b41ccaeeb6340a5358e6ba9269cf 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp
++++ b/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp
+@@ -5481,7 +5481,7 @@ bool TextureCache::HasPendingGuestReadback(uint64_t address, uint64_t size) {
+ 	return pending;
+ }
+ 
+-bool TextureCache::InvalidateMemory(uint64_t address, uint64_t size) {
++bool TextureCache::InvalidateMemory(uint64_t address, uint64_t size, bool buffer_knows) {
+ 	ImagePageTable::PageRange pages {};
+ 	if (ImagePageTable::TryGetPageRange(address, size, pages) &&
+ 	    !m_registered_pages.Any(pages.first, pages.last_exclusive)) {
+@@ -5493,7 +5493,7 @@ bool TextureCache::InvalidateMemory(uint64_t address, uint64_t size) {
+ 	}
+ 	FlushLazyReadback(address, size);
+ 	std::scoped_lock lock {m_lock};
+-	return InvalidateLocked(address, size);
++	return InvalidateLocked(address, size, false, buffer_knows);
+ }
+ 
+ // A write that waits for the GPU to complete the work before it runs on the priority operations thread. The GPU
+@@ -5561,7 +5561,8 @@ void TextureCache::InvalidateLateBytes(uint64_t address, uint64_t size) {
+ 	(void)InvalidateLocked(address, size, true);
+ }
+ 
+-bool TextureCache::InvalidateLocked(uint64_t address, uint64_t size, bool spare_drawn) {
++bool TextureCache::InvalidateLocked(uint64_t address, uint64_t size, bool spare_drawn, bool buffer_knows) {
++	const auto drawn = [](const Image& image) { return image.IsGpuModified() || image.HasOwnTexels(); };
+ 	const auto page_begin = Common::AlignDown(address, TRACKER_PAGE_SIZE);
+ 	const auto page_end   = Common::AlignUp(address + size, TRACKER_PAGE_SIZE);
+ 	Common::SmallVector<ImageId, 8> image_ids;
+@@ -5572,11 +5573,24 @@ bool TextureCache::InvalidateLocked(uint64_t address, uint64_t size, bool spare_
+ 		if (spare_drawn && !owner.IsDefinitelyCpuDirty()) {
+ 			// A stencil plane shares the native image of its depth image, and draws only mark that one.
+ 			const auto* depth = owner.depth_id ? m_slot_images.try_get(owner.depth_id) : nullptr;
+-			if (owner.IsGpuModified() || (depth != nullptr && depth->IsGpuModified())) {
++			if (drawn(owner) || (depth != nullptr && drawn(*depth))) {
+ 				continue;
+ 			}
+ 		}
+ 		if (owner.Overlaps(address, size)) {
++			if (buffer_knows && owner.buffer_mod_prefix != 0 && owner.HasOwnTexels()) {
++				// Only the start of this picture is to be loaded, and that takes the new bytes with it. The mark may grow, but
++				// not over a gap: what lies there is older than the picture.
++				const auto known = owner.info.data.address + owner.buffer_mod_prefix;
++				if (address + size <= known) {
++					continue;
++				}
++				if (const auto end = address + size - owner.info.data.address;
++				    address <= known && PrefixMergeable(owner, end)) {
++					owner.MarkBufferModifiedPrefix(BufferModSource::None, end, true);
++					continue;
++				}
++			}
+ 			if (TryInvalidatePartial(owner, address, size, PartialDirtyGranule)) {
+ 				continue;
+ 			}
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.h b/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.h
+index 6d83996629fde9257f7f512ef606fe87c4570114..39c9bad0dad0ab06f40d2c94efd5fb5611e1ebae 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.h
++++ b/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.h
+@@ -110,7 +110,8 @@ public:
+ 	[[nodiscard]] bool ClearImageFromBuffer(CommandBuffer& command, uint64_t address, uint64_t size,
+ 	                                        uint32_t packed_clear);
+ 	[[nodiscard]] bool TryFillZeroImage(CommandBuffer& command, uint64_t address, uint64_t size);
+-	bool               InvalidateMemory(uint64_t address, uint64_t size);
++	// buffer_knows: a buffer over this memory, if there is one, has the new bytes as well (BufferCache::WriteAroundGpuWrites).
++	bool               InvalidateMemory(uint64_t address, uint64_t size, bool buffer_knows = false);
+ 	// The bytes came late, without anybody noticing. Images the GPU has drawn into since they were loaded are newer and stay.
+ 	void               InvalidateLateBytes(uint64_t address, uint64_t size);
+ 	// The execution thread calls this before the first operation of every submission and after every register
+@@ -530,7 +531,8 @@ private:
+ 	void               DisarmLazyReadback(Image& image);
+ 	void               FlushLazyImages(std::span<const std::pair<ImageId, uint64_t>> images);
+ 	[[nodiscard]] static bool ReadbackArmedIn(const Image& image, uint64_t address, uint64_t size) noexcept;
+-	[[nodiscard]] bool        InvalidateLocked(uint64_t address, uint64_t size, bool spare_drawn = false);
++	[[nodiscard]] bool        InvalidateLocked(uint64_t address, uint64_t size, bool spare_drawn = false,
++	                                           bool buffer_knows = false);
+ 	[[nodiscard]] bool        InvalidateFromCompletion(uint64_t address, uint64_t size);
+ 	[[nodiscard]] static uint64_t ReadbackConsumerKey(const ImageInfo& info) noexcept;
+ 	void                      NoteDiscardedTarget(ImageId id, const Image& image);
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/renderContext.cpp b/source/core/kyty/graphics/host_gpu/renderer/renderContext.cpp
+index af4498d78405ec25aced08d1b52da24837f02755..5ca8ce2c74f15e2ec1ea44cf3fe1d2100238902b 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/renderContext.cpp
++++ b/source/core/kyty/graphics/host_gpu/renderer/renderContext.cpp
+@@ -359,7 +359,7 @@ bool RenderContext::WriteAroundGpuWrites(void* destination, const void* data, ui
+ 		return false;
+ 	}
+ 	// The write went past the page protection, so nobody else tells the images there.
+-	m_texture_cache.InvalidateMemory(vaddr, size);
++	m_texture_cache.InvalidateMemory(vaddr, size, true);
+ 	return true;
+ }
+ 

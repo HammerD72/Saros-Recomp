@@ -1,0 +1,55 @@
+diff --git a/source/core/libs/prx/libSceAgcDriver/KytyShim/src/MemoryGpu.cpp b/source/core/libs/prx/libSceAgcDriver/KytyShim/src/MemoryGpu.cpp
+index 95e88566e7b977846a3aac061b7671a0f0921216..45f5b70434a39a83ad13f08935987e12f14ac17c 100644
+--- a/source/core/libs/prx/libSceAgcDriver/KytyShim/src/MemoryGpu.cpp
++++ b/source/core/libs/prx/libSceAgcDriver/KytyShim/src/MemoryGpu.cpp
+@@ -449,9 +449,11 @@ private:
+ 	struct Part {
+ 		uint64_t          address = 0, size = 0, sum = 0;
+ 		Clock::time_point since, next, changed, copied;
++		Clock::time_point first;          // of the first change
+ 		Clock::duration   calm {};        // so long without a change, and the write is over
+ 		bool              filled = false; // it has changed since the write began
+ 		bool              held   = false; // the GPU had a copy when it was last looked at
++		bool              early  = false; // it has had one from before the first change
+ 		uint64_t          epoch  = 0;     // of the faults of the game then
+ 
+ 		[[nodiscard]] uint64_t End() const noexcept { return address + size; }
+@@ -540,7 +542,10 @@ private:
+ 		if (copied && !part.held) part.copied = now;
+ 		if (sum != part.sum) {
+ 			// A slow disk also takes its time between the first bytes and the last.
+-			if (!part.filled) part.calm = std::clamp<Clock::duration>(2 * (now - part.since), milliseconds(100), seconds(2));
++			if (!part.filled) {
++				part.calm  = std::clamp<Clock::duration>(2 * (now - part.since), milliseconds(100), seconds(2));
++				part.first = now;
++			}
+ 			part.sum     = sum;
+ 			part.changed = now;
+ 			part.filled  = true;
+@@ -553,19 +558,22 @@ private:
+ 		}
+ 		part.held  = copied;
+ 		part.epoch = Epoch(part);
+-		if (part.filled && now - part.changed > part.calm) {
++		// The game may go on writing here by itself, so five seconds after the first change it is over in any case.
++		if (part.filled && (now - part.changed > part.calm || now - part.first > seconds(5))) {
+ 			// Only a sample was looked at.  A copy from the time of the last change could still lack something.
+ 			if (copied && part.copied - part.changed < milliseconds(20)) GiveUpCopies(part, renew);
+ 			return true;
+ 		}
+-		// A disk that does not answer can take half a minute.  That matters only where the GPU has a copy from before.
+-		const auto age = now - part.since;
++		// A disk that does not answer can take half a minute.  That matters only where the GPU has had a copy from before.  Once the
++		// first bytes are there, the time counts from them: the rest is still to come.
++		const auto age   = now - (part.filled ? part.first : part.since);
+ 		const bool early = copied && !part.filled;
++		part.early |= early;
+ 		part.next        = now + (age < milliseconds(200) || (early && age < seconds(5)) ? milliseconds(4)
+ 		                          : age < seconds(1)                                      ? milliseconds(16)
+ 		                          : age < seconds(5)                                      ? milliseconds(64)
+ 		                                                                                  : seconds(1));
+-		return age > (copied && m_open.size() < MostParts / 4 ? seconds(60) : seconds(5));
++		return !part.filled && age > (part.early && m_open.size() < MostParts / 4 ? seconds(60) : seconds(5));
+ 	}
+ 
+ 	// Looks at every part that is due.  Copies are given up without the list being locked: that can wait for the thread that draws,

@@ -1,0 +1,18 @@
+diff --git a/source/core/kyty/graphics/guest_gpu/graphicsRun.cpp b/source/core/kyty/graphics/guest_gpu/graphicsRun.cpp
+index 1565d501ec8a581ed99eec4178445569c2051902..3423ba37f6b5e96b25bf41ae9fcb2b27d5b12f46 100644
+--- a/source/core/kyty/graphics/guest_gpu/graphicsRun.cpp
++++ b/source/core/kyty/graphics/guest_gpu/graphicsRun.cpp
+@@ -5900,10 +5900,11 @@ void CommandProcessor::ExecuteReleaseMem(uint32_t data_sel, bool interrupt, void
+ 			copies->WaitGuestWrites();
+ 		}
+ 	};
+-	const auto write_label = [this, address, data_sel, interrupt, issue, &order_host_copies](const void* value, uint64_t size) {
++	const auto write_label = [this, address, data_sel, issue, &order_host_copies](const void* value, uint64_t size) {
+ 		const auto vaddr   = reinterpret_cast<uint64_t>(address);
+ 		auto&      buffers = m_renderer.GetBufferCache();
+-		if (AsyncReleaseMemEnabled() && !interrupt && data_sel >= 1u && data_sel <= 3u) {
++		// With an interrupt as well: that one is booked for the open tick below, and the tick waits for these copies.
++		if (AsyncReleaseMemEnabled() && data_sel >= 1u && data_sel <= 3u) {
+ 			if (auto* copies = GetScheduler().HostCopies();
+ 			    copies != nullptr && GuestGpu::IsGpuThread() && !copies->IsIdle()) {
+ 				const bool valid    = GuestRange {vaddr, size}.Valid();

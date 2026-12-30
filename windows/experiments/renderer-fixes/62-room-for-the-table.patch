@@ -1,0 +1,215 @@
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.cpp b/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.cpp
+index bc2d6ffa108b7efeeb5fd09d19a6ce2f93bbc4b4..ae5f6eb4889d6f58a81296a8c7c887dad14cc57e 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.cpp
++++ b/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.cpp
+@@ -886,9 +886,105 @@ void BufferCache::PrepareTableMemory() {
+ 	if (table.types == 0 || m_graphics.device.createFence(&fence, nullptr, &table.fence) != vk::Result::eSuccess) {
+ 		EXIT("BufferCache: no memory for the table of shader addresses\n");
+ 	}
++	// Saros needs three pools and reaches the third only while it runs. A card that is full by then can refuse it, and NVIDIA's
++	// driver takes nothing but the card's memory for such a table. So there is more than that from the start.
++	for (uint32_t pool = 0; pool < TablePoolsAtStart; pool++) {
++		AddTablePool();
++	}
+ 	BackTable(NATIVE_RT_CONTEXT_PAGE * sizeof(vk::DeviceAddress), sizeof(vk::DeviceAddress));
+ }
+ 
++// Hands work for the table to the card and waits until it is done.
++template <typename HandOver>
++void BufferCache::SubmitForTable(const HandOver& hand_over) {
++	auto&      table = m_table_memory;
++	const auto check = [&](vk::Result result) {
++		if (result != vk::Result::eSuccess) {
++			m_scheduler.GetMasterSemaphore().LogFailure(result);
++			EXIT("BufferCache: the table of shader addresses gets no memory: %s\n", vk::to_string(result).c_str());
++		}
++	};
++	{
++		Common::LockGuard lock(m_graphics.queue_mutex);
++		check(hand_over());
++	}
++	check(m_graphics.device.waitForFences(1, &table.fence, VK_TRUE, UINT64_MAX));
++	check(m_graphics.device.resetFences(1, &table.fence));
++}
++
++// More memory for the table, zeroed.
++void BufferCache::AddTablePool() {
++	auto& table = m_table_memory;
++	vk::MemoryAllocateFlagsInfo flags {};
++	flags.flags = vk::MemoryAllocateFlagBits::eDeviceAddress;
++	vk::MemoryAllocateInfo allocate {};
++	allocate.pNext          = &flags;
++	allocate.allocationSize = table.block * TableBlocksPerPool;
++	vk::DeviceMemory     pool   = nullptr;
++	vk::Buffer           whole  = nullptr;
++	vk::CommandPool      source = nullptr;
++	vk::BufferCreateInfo create {};
++	create.size  = allocate.allocationSize;
++	create.usage = vk::BufferUsageFlagBits::eTransferDst;
++	vk::CommandPoolCreateInfo commands {};
++	commands.queueFamilyIndex = m_graphics.queue_family;
++	auto&                  device  = m_graphics.device;
++	vk::CommandBuffer      command = nullptr;
++	vk::MemoryRequirements also {};
++	if (device.createBuffer(&create, nullptr, &whole) != vk::Result::eSuccess ||
++	    device.createCommandPool(&commands, nullptr, &source) != vk::Result::eSuccess) {
++		EXIT("BufferCache: no more memory for the table of shader addresses\n");
++	}
++	device.getBufferMemoryRequirements(whole, &also);
++	// The card's memory first. When it is full, the PC's, if the driver allows it: slower, but the game goes on.
++	const auto& known    = m_graphics.physical_device_memory_properties;
++	const auto  allocated = [&](bool on_card) {
++		using Flag = vk::MemoryPropertyFlagBits;
++		for (uint32_t type = 0; type < known.memoryTypeCount; type++) {
++			const auto properties = known.memoryTypes[type].propertyFlags;
++			if ((table.types & also.memoryTypeBits & (1u << type)) == 0 || static_cast<bool>(properties & Flag::eDeviceLocal) != on_card ||
++			    static_cast<bool>(properties & (Flag::eProtected | Flag::eLazilyAllocated | Flag::eDeviceCoherentAMD))) {
++				continue;
++			}
++			allocate.memoryTypeIndex = type;
++			if (device.allocateMemory(&allocate, nullptr, &pool) == vk::Result::eSuccess) {
++				return true;
++			}
++		}
++		return false;
++	};
++	const bool on_card = allocated(true);
++	if ((!on_card && !allocated(false)) || device.bindBufferMemory(whole, pool, 0) != vk::Result::eSuccess) {
++		EXIT("BufferCache: no more memory for the table of shader addresses\n");
++	}
++	vk::CommandBufferAllocateInfo one {};
++	one.commandPool        = source;
++	one.level              = vk::CommandBufferLevel::ePrimary;
++	one.commandBufferCount = 1;
++	vk::CommandBufferBeginInfo begin {};
++	begin.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit;
++	if (device.allocateCommandBuffers(&one, &command) != vk::Result::eSuccess ||
++	    command.begin(&begin) != vk::Result::eSuccess) {
++		EXIT("BufferCache: the table of shader addresses cannot be cleared\n");
++	}
++	command.fillBuffer(whole, 0, VK_WHOLE_SIZE, 0);
++	if (command.end() != vk::Result::eSuccess) {
++		EXIT("BufferCache: the table of shader addresses cannot be cleared\n");
++	}
++	vk::SubmitInfo info {};
++	info.commandBufferCount = 1;
++	info.pCommandBuffers    = &command;
++	SubmitForTable([&] { return m_graphics.queue.submit(1, &info, table.fence); });
++	device.destroyCommandPool(source);
++	device.destroyBuffer(whole);
++	table.pools.push_back(pool);
++	if (table.pools.size() >= TablePoolsAtStart || !on_card) {
++		std::fprintf(stderr, "[kyty-memory] table of shader addresses: %u of %zu blocks of %llu KiB in use, memory for %zu%s\n",
++		             table.used, table.backed.size(), static_cast<unsigned long long>(table.block >> 10u),
++		             table.pools.size() * TableBlocksPerPool, on_card ? "" : ", the last of it in the PC's memory");
++	}
++}
++
+ // Gives this part of the table memory. Waits for it, so that a command recorded after it can write there. The wait ends when the
+ // card has done everything before it, so some of the memory beside it comes along: the next buffers are often close by.
+ void BufferCache::BackTable(uint64_t offset, uint64_t size) {
+@@ -924,74 +1020,9 @@ void BufferCache::BackTable(uint64_t offset, uint64_t size) {
+ 		}
+ 		const uint32_t place = table.used % TableBlocksPerPool;
+ 		if (table.used == table.pools.size() * TableBlocksPerPool) {
+-			vk::MemoryAllocateFlagsInfo flags {};
+-			flags.flags = vk::MemoryAllocateFlagBits::eDeviceAddress;
+-			vk::MemoryAllocateInfo allocate {};
+-			allocate.pNext          = &flags;
+-			allocate.allocationSize = table.block * TableBlocksPerPool;
+-			vk::DeviceMemory     pool   = nullptr;
+-			vk::Buffer           whole  = nullptr;
+-			vk::CommandPool      source = nullptr;
+-			vk::BufferCreateInfo create {};
+-			create.size  = allocate.allocationSize;
+-			create.usage = vk::BufferUsageFlagBits::eTransferDst;
+-			vk::CommandPoolCreateInfo commands {};
+-			commands.queueFamilyIndex = m_graphics.queue_family;
+-			auto&                  device  = m_graphics.device;
+-			vk::CommandBuffer      command = nullptr;
+-			vk::MemoryRequirements also {};
+-			if (device.createBuffer(&create, nullptr, &whole) != vk::Result::eSuccess ||
+-			    device.createCommandPool(&commands, nullptr, &source) != vk::Result::eSuccess) {
+-				EXIT("BufferCache: no more memory for the table of shader addresses\n");
+-			}
+-			device.getBufferMemoryRequirements(whole, &also);
+-			// The card's memory first. When it is full, the PC's: slower, but the game goes on.
+-			const auto& known    = m_graphics.physical_device_memory_properties;
+-			const auto  allocated = [&](bool on_card) {
+-				using Flag = vk::MemoryPropertyFlagBits;
+-				for (uint32_t type = 0; type < known.memoryTypeCount; type++) {
+-					const auto properties = known.memoryTypes[type].propertyFlags;
+-					if ((table.types & also.memoryTypeBits & (1u << type)) == 0 || static_cast<bool>(properties & Flag::eDeviceLocal) != on_card ||
+-					    static_cast<bool>(properties & (Flag::eProtected | Flag::eLazilyAllocated | Flag::eDeviceCoherentAMD))) {
+-						continue;
+-					}
+-					allocate.memoryTypeIndex = type;
+-					if (device.allocateMemory(&allocate, nullptr, &pool) == vk::Result::eSuccess) {
+-						return true;
+-					}
+-				}
+-				return false;
+-			};
+-			const bool on_card = allocated(true);
+-			if ((!on_card && !allocated(false)) || device.bindBufferMemory(whole, pool, 0) != vk::Result::eSuccess) {
+-				EXIT("BufferCache: no more memory for the table of shader addresses\n");
+-			}
+-			vk::CommandBufferAllocateInfo one {};
+-			one.commandPool        = source;
+-			one.level              = vk::CommandBufferLevel::ePrimary;
+-			one.commandBufferCount = 1;
+-			vk::CommandBufferBeginInfo begin {};
+-			begin.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit;
+-			if (device.allocateCommandBuffers(&one, &command) != vk::Result::eSuccess ||
+-			    command.begin(&begin) != vk::Result::eSuccess) {
+-				EXIT("BufferCache: the table of shader addresses cannot be cleared\n");
+-			}
+-			command.fillBuffer(whole, 0, VK_WHOLE_SIZE, 0);
+-			if (command.end() != vk::Result::eSuccess) {
+-				EXIT("BufferCache: the table of shader addresses cannot be cleared\n");
+-			}
+-			vk::SubmitInfo info {};
+-			info.commandBufferCount = 1;
+-			info.pCommandBuffers    = &command;
+-			submit([&] { return m_graphics.queue.submit(1, &info, table.fence); });
+-			device.destroyCommandPool(source);
+-			device.destroyBuffer(whole);
+-			table.pools.push_back(pool);
+-			std::fprintf(stderr, "[kyty-memory] table of shader addresses: %u of %zu blocks of %llu KiB in use, memory for %zu%s\n",
+-			             table.used, table.backed.size(), static_cast<unsigned long long>(table.block >> 10u),
+-			             table.pools.size() * TableBlocksPerPool, on_card ? "" : ", the last of it in the PC's memory");
+-		}
+-		binds.push_back({.resourceOffset = index * table.block, .size = table.block, .memory = table.pools.back(),
++			AddTablePool();
++		}
++		binds.push_back({.resourceOffset = index * table.block, .size = table.block, .memory = table.pools[table.used / TableBlocksPerPool],
+ 		                 .memoryOffset = place * table.block});
+ 		table.backed[index] = true;
+ 		table.used++;
+@@ -1004,7 +1035,7 @@ void BufferCache::BackTable(uint64_t offset, uint64_t size) {
+ 	vk::BindSparseInfo info {};
+ 	info.bufferBindCount = 1;
+ 	info.pBufferBinds    = &buffer;
+-	submit([&] { return m_graphics.queue.bindSparse(1, &info, table.fence); });
++	SubmitForTable([&] { return m_graphics.queue.bindSparse(1, &info, table.fence); });
+ }
+ 
+ BufferCache::~BufferCache() {
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.h b/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.h
+index 3e31f01005fe248988901d8d7a7b5353b267f742..fb890530eb47c1473ae121fb8898702ca58f38b0 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.h
++++ b/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.h
+@@ -615,9 +615,13 @@ private:
+ 		uint32_t                      used  = 0;
+ 	};
+ 	static constexpr uint32_t TableBlocksPerPool = 256;
++	static constexpr uint32_t TablePoolsAtStart  = 4; // 64 MiB
+ 	static constexpr uint64_t TableBlocksAtOnce  = 8; // 1 GiB of the game's memory
+ 	TableMemory m_table_memory;
+ 	void        PrepareTableMemory();
++	void        AddTablePool();
++	template <typename HandOver>
++	void        SubmitForTable(const HandOver& hand_over);
+ 	void        BackTable(uint64_t offset, uint64_t size);
+ 	Common::SlotVector<Buffer>                        m_slot_buffers;
+ 	Common::LeastRecentlyUsedCache<BufferId, uint64_t> m_lru_cache;

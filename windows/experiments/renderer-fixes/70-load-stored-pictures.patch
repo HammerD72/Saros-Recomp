@@ -1,0 +1,212 @@
+diff --git a/source/core/kyty/graphics/host_gpu/memoryTracker.h b/source/core/kyty/graphics/host_gpu/memoryTracker.h
+index 8dad1ab20df20e38a38b06745956a1f3cd47be89..7820d00d59bbb144da64bf3d886cbf15f7b0b815 100644
+--- a/source/core/kyty/graphics/host_gpu/memoryTracker.h
++++ b/source/core/kyty/graphics/host_gpu/memoryTracker.h
+@@ -110,10 +110,10 @@ public:
+ 			manager->MarkCpuDirtyUnlessGpuDirty(offset, bytes);
+ 		});
+ 	}
+-	void MarkRegionAsCpuModifiedUnlessGpuWrites(uint64_t vaddr, uint64_t size) noexcept {
+-		Iterate<false>(vaddr, size, [](RegionManager* manager, uint64_t offset, uint64_t bytes) {
++	void MarkRegionAsCpuModifiedUnlessGpuWrites(uint64_t vaddr, uint64_t size, bool maybe_newer) noexcept {
++		Iterate<false>(vaddr, size, [maybe_newer](RegionManager* manager, uint64_t offset, uint64_t bytes) {
+ 			std::scoped_lock lock(manager->lock);
+-			manager->MarkCpuDirtyUnlessGpuWrites(offset, bytes);
++			manager->MarkCpuDirtyUnlessGpuWrites(offset, bytes, maybe_newer);
+ 		});
+ 	}
+ #if KYTY_BUILD == KYTY_BUILD_DEBUG
+diff --git a/source/core/kyty/graphics/host_gpu/regionManager.h b/source/core/kyty/graphics/host_gpu/regionManager.h
+index 7b84e3329ee775efcf680a5781230155188c78ef..d27a4153d72b7ce5315223023a07dd72c82978ed 100644
+--- a/source/core/kyty/graphics/host_gpu/regionManager.h
++++ b/source/core/kyty/graphics/host_gpu/regionManager.h
+@@ -532,15 +532,16 @@ public:
+ 		}
+ 	}
+ 
+-	// For bytes that the renderer itself has stored. Pages that the GPU has ever written through a buffer or an address keep what it
+-	// has, as in RC3. A picture that is long out of use can be stored over results that the game has read back already, and a
+-	// write through an address is noted only a frame later: on a page that counts as written by the game the note would be lost.
+-	void MarkCpuDirtyUnlessGpuWrites(uint64_t offset, uint64_t size) {
++	// For bytes that the renderer itself has stored: a buffer over them has to load them again. Pages keep what the GPU has while
++	// that is still to be read back, and where it has ever written through an address: such a write is noted only a frame later, and
++	// on a page that counts as written by the game the note would be lost. maybe_newer: a buffer write may be newer than what was
++	// stored, so pages that the GPU has ever written keep it, as in RC3.
++	void MarkCpuDirtyUnlessGpuWrites(uint64_t offset, uint64_t size, bool maybe_newer) {
+ 		const auto [start, end] = GetPageRange(offset, size);
+ 		auto pages              = m_gpu_dirty.ComplementRange(start, end);
+ 		if (SpareNotedPages()) {
+-			const RegionBits written(m_gpu_written, start, end);
+-			pages &= ~written;
++			const RegionBits spared(maybe_newer ? m_gpu_written : m_gpu_noted, start, end);
++			pages &= ~spared;
+ 		}
+ 		for (const auto [first, last]: pages) {
+ 			ChangeState<DirtySource::Cpu, true>(first * TRACKER_PAGE_SIZE, (last - first) * TRACKER_PAGE_SIZE);
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.cpp b/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.cpp
+index 6bfb1477c2f06b202739561c641abea4a802c943..3dce853a676f928345368fa83500d4d337720e97 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.cpp
++++ b/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.cpp
+@@ -1203,12 +1203,29 @@ void BufferCache::InvalidateUnlessGpuModified(uint64_t vaddr, uint64_t size) noe
+ 	}
+ }
+ 
+-void BufferCache::InvalidateStored(uint64_t vaddr, uint64_t size) noexcept {
++void BufferCache::InvalidateStored(uint64_t vaddr, uint64_t size, bool maybe_newer) noexcept {
+ 	if (GuestRange {vaddr, size}.Valid()) {
+-		m_memory_tracker.MarkRegionAsCpuModifiedUnlessGpuWrites(vaddr, size);
++		m_memory_tracker.MarkRegionAsCpuModifiedUnlessGpuWrites(vaddr, size, maybe_newer);
+ 	}
+ }
+ 
++RangeSet BufferCache::PagesWrittenAfter(uint64_t vaddr, uint64_t size, uint64_t tick) const {
++	RangeSet   pages;
++	const auto add = [&](uint64_t begin, uint64_t end) {
++		if (begin < end) {
++			begin = Common::AlignDown(begin, TRACKER_PAGE_SIZE);
++			(void)pages.Add(begin, Common::AlignUp(end, TRACKER_PAGE_SIZE) - begin);
++		}
++	};
++	m_write_ticks.ForEachAfter(vaddr, vaddr + size, tick, add);
++	if (m_scheduler.CurrentTick() > tick) {
++		for (const auto& [start, bytes]: m_pending_writes) {
++			add(std::max(start, vaddr), std::min(start + bytes, vaddr + size));
++		}
++	}
++	return pages;
++}
++
+ static bool WriteFaultBlocks() {
+ 	static const bool on = [] {
+ 		const char* value = std::getenv("KYTY_WRITE_FAULT_BLOCKS");
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.h b/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.h
+index 207f125e5c25287fedc6296dda5a2e31e169f1fa..f99dd238dd78a29a710a2445684c0f19f551e3b4 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.h
++++ b/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.h
+@@ -170,8 +170,11 @@ public:
+ 	uint64_t               DropFreedRange(uint64_t vaddr, uint64_t size, bool read_back, FreeBlocksQuery free_blocks,
+ 	                                      FreeBlockSplits* splits);
+ 	void                   InvalidateUnlessGpuModified(uint64_t vaddr, uint64_t size) noexcept;
+-	// The renderer has stored a picture there.
+-	void                   InvalidateStored(uint64_t vaddr, uint64_t size) noexcept;
++	// The renderer has stored a picture there. maybe_newer: a page from PagesWrittenAfter.
++	void                   InvalidateStored(uint64_t vaddr, uint64_t size, bool maybe_newer) noexcept;
++	// Pages there that may have a buffer write of the GPU that is newer than this tick: a shader can have written anywhere in its
++	// buffer, and a buffer that became part of a larger one counts as written then. GPU thread.
++	[[nodiscard]] RangeSet PagesWrittenAfter(uint64_t vaddr, uint64_t size, uint64_t tick) const;
+ 	void                   ReadMemory(uint64_t vaddr, uint64_t size, bool is_write = false,
+ 	                                  bool guest_fault = false);
+ 	void                   ReadCommandMemory(uint64_t vaddr, uint64_t size);
+@@ -580,6 +583,18 @@ private:
+ 	public:
+ 		void Assign(uint64_t begin, uint64_t end, uint64_t tick);
+ 		[[nodiscard]] uint64_t Latest(uint64_t begin, uint64_t end) const;
++		template <typename Func>
++		void ForEachAfter(uint64_t begin, uint64_t end, uint64_t tick, Func&& func) const {
++			auto it = m_ranges.upper_bound(begin);
++			if (it != m_ranges.begin()) {
++				--it;
++			}
++			for (; it != m_ranges.end() && it->first < end; ++it) {
++				if (it->second.end > begin && it->second.tick > tick) {
++					func(std::max(begin, it->first), std::min(end, it->second.end));
++				}
++			}
++		}
+ 
+ 	private:
+ 		struct Range {
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp b/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp
+index d487c855d4aaa461616e28ba4b940f00a4c32830..ef3310f809452c14c21bae4e097bbeead2314f55 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp
++++ b/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp
+@@ -1511,6 +1511,7 @@ void TextureCache::CopyImage(ImageId destination_id, ImageId source_id) {
+ 	}
+ 	if (source.IsGpuModified()) {
+ 		destination.MarkGpuModified();
++		destination.drawn_tick = std::max(destination.drawn_tick, source.drawn_tick);
+ 		AddOverwritten(destination, source);
+ 	}
+ 	destination.ClearBufferModified();
+@@ -1531,6 +1532,7 @@ void TextureCache::CopyImageMip(ImageId destination_id, ImageId source_id, uint3
+ 	destination.CopyMip(source, mip, layer);
+ 	if (source.IsGpuModified()) {
+ 		destination.MarkGpuModified();
++		destination.drawn_tick = std::max(destination.drawn_tick, source.drawn_tick);
+ 		AddOverwritten(destination, source);
+ 	}
+ }
+@@ -2782,6 +2784,12 @@ bool TextureCache::UploadImageLayers(Image& image) {
+ 	if (static_cast<uint64_t>(dirty_layers) * slice > info.data.size / PartialUploadMaxShare) {
+ 		return false;
+ 	}
++	// As for a whole image (InitializeImage): where a picture was stored, a buffer can still have what was there before it.
++	const auto written_back = FindWrittenBack(info.data);
++	if (written_back) {
++		m_scheduler.Wait(*written_back);
++		m_scheduler.WaitPriorityOperations(*written_back);
++	}
+ 	const auto chunk_layers =
+ 	    static_cast<uint32_t>(std::max<uint64_t>(1, PartialUploadChunk / slice));
+ 	for (uint32_t layer = 0; layer < layers;) {
+@@ -2794,7 +2802,7 @@ bool TextureCache::UploadImageLayers(Image& image) {
+ 			count++;
+ 		}
+ 		const auto [source, source_offset] =
+-		    m_buffer_cache.ObtainBufferForImage(base + slice * layer, slice * count);
++		    m_buffer_cache.ObtainBufferForImage(base + slice * layer, slice * count, nullptr, written_back.has_value());
+ 		if (source == nullptr) {
+ 			EXIT("TextureCache: failed to obtain image upload source\n");
+ 		}
+@@ -4391,6 +4399,9 @@ void TextureCache::CommitGpuWrite(Image& image, bool takes_memory) {
+ 	image.ClearBufferModified();
+ 	image.RefreshComplete();
+ 	image.MarkGpuModified();
++	if (takes_memory) {
++		image.drawn_tick = m_scheduler.CurrentTick();
++	}
+ 	image.overwritten.reset();
+ 	if (image.may_be_recorded) {
+ 		// From here on guest memory has an older picture.
+@@ -5064,7 +5075,9 @@ bool TextureCache::DownloadImageMemory(ImageId id) {
+ 	m_scheduler.DeferPriorityOperation(
+ 	    [this, download = std::move(download), pending, trapped = m_readback_storage_images
+ #if defined(ANYPS5_KYTY)
+-	     , snapshot = std::move(snapshot)
++	     , snapshot = std::move(snapshot),
++	     // What the GPU may have written there through a buffer after the last draw. The game may have read it back since.
++	     newer_pages = m_buffer_cache.PagesWrittenAfter(range.address, range.size, image.drawn_tick)
+ #endif
+ 	] {
+ 		    const auto& write_back = pending->write_back;
+@@ -5119,10 +5132,16 @@ bool TextureCache::DownloadImageMemory(ImageId id) {
+ 				    }
+ 			    });
+ 		    });
+-		    // The memory has new contents. A buffer that holds a copy of it has to load it again.
++		    // The memory has new contents. A buffer that holds a copy of it has to load it again, unless its own bytes are newer.
+ 		    if (WriteBackMarksPages()) {
++			    newer_pages.ForEach([&](uint64_t begin, uint64_t end) {
++				    written.ForEachInRange(begin, end - begin, [&](uint64_t first, uint64_t last) {
++					    m_buffer_cache.InvalidateStored(first, last - first, true);
++				    });
++				    (void)written.Subtract(begin, end - begin);
++			    });
+ 			    written.ForEach([&](uint64_t begin, uint64_t end) {
+-				    m_buffer_cache.InvalidateStored(begin, end - begin);
++				    m_buffer_cache.InvalidateStored(begin, end - begin, false);
+ 			    });
+ 		    }
+ #else
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/image/image.h b/source/core/kyty/graphics/host_gpu/renderer/image/image.h
+index 3cab719ee0a0f8cc3abe17f1c7d52f64013c2d65..18ec06988dbfaa57f08707668a21c02dfab114ca 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/image/image.h
++++ b/source/core/kyty/graphics/host_gpu/renderer/image/image.h
+@@ -362,6 +362,7 @@ public:
+ 	bool             partial_candidate = false;
+ 	ImageId          depth_id {};
+ 	uint64_t         write_count        = 0;
++	uint64_t         drawn_tick         = 0; // of the last submission that wrote the picture (TextureCache::CommitGpuWrite)
+ 	bool             may_be_recorded    = true; // guest memory may count as holding this picture (TextureCache::m_written_back)
+ 	uint64_t         candidate_clear_key = 0;
+ 	// For looks of the table of all textures that leave the metadata alone (TextureCache::MaterializeColorClear): the clear codes
