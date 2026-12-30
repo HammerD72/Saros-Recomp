@@ -202,58 +202,18 @@ index 266e165094a14a0b27f1d5fce454492716c86ceb..0314f81d78499afcfb8f3acbf707b275
  		if (target.metadata != 0 && target.requested.IsDepth() && textures.IsMetaCleared(target.metadata, target.slice))
  			return false;
 diff --git a/source/core/kyty/graphics/host_gpu/renderer/renderCompute.cpp b/source/core/kyty/graphics/host_gpu/renderer/renderCompute.cpp
-index d72ae17f3730c1394ac9b48f9fae54adc51b9c35..76dc1522a678eff05f3150c57375395e328ec63a 100644
+index d72ae17f3730c1394ac9b48f9fae54adc51b9c35..174213de10411656b95242ef24a714cda85b8f4e 100644
 --- a/source/core/kyty/graphics/host_gpu/renderer/renderCompute.cpp
 +++ b/source/core/kyty/graphics/host_gpu/renderer/renderCompute.cpp
-@@ -528,8 +528,16 @@ static bool PrepareNativeRayTracing(RenderContext& context, const CommandRecorde
+@@ -526,6 +526,8 @@ static bool PrepareNativeRayTracing(RenderContext& context, const CommandRecorde
+ // The first pass of a light bake: "walk" prepares the pass like any other but does not run it. That shows what the host
+ // does not know of the scene yet, and the next one has it (see RayTracing::BeginsBake). The graphics card is waited for
  // in between, which nobody sees: the game keeps the screen black while it bakes.
++// It also waits once after a menu, a film or the loading of a level, 22 to 55 ms before the picture goes on. The size of the pass
++// cannot tell a bake from play: it always has 250 groups.
  constexpr uint32_t WalkOnly = 3;
  
-+// After a bake the game goes on with the same pass in small steps, and the picture is visible then. Those never wait, and they
-+// do not count as passes of a bake either. A small step has 8,000 rays, 250 groups of 32, a pass of a bake 16,384 or 512
-+// groups. groups: 0 when only the graphics card knows them.
-+constexpr uint64_t SmallStepOfBake = 384;
-+
  template <class Walk>
--static void CompleteSceneForBake(RenderContext& context, const ShaderStageRuntime& stage, const Walk& walk) {
-+static void CompleteSceneForBake(RenderContext& context, const ShaderStageRuntime& stage, uint64_t groups, const Walk& walk) {
-+	if (groups != 0 && groups <= SmallStepOfBake) {
-+		return;
-+	}
- 	const auto&            program   = stage.module->info;
- 	auto&                  native_rt = *context.GetRayTracing();
- 	auto&                  buffers   = context.GetBufferCache();
-@@ -575,8 +583,9 @@ static void CompleteSceneForBake(RenderContext& context, const ShaderStageRuntim
- 		left  = open;
- 	}
- 	::Log::WriteToConsoleAndLog(fmt::format(
--	    "[RT] light bake, cs 0x{:016x}: {} shapes were missing, {} after {} walk(s), {}; first walk {} ms, the others {} ms\n",
--	    program.shader_hash, first, left, walks, whole ? "the scene is complete" : "NOT complete", ms(begin - start),
-+	    "[RT] light bake, cs 0x{:016x}, {} groups: {} shapes were missing, {} after {} walk(s), {}; first walk {} ms, the others {} "
-+	    "ms\n",
-+	    program.shader_hash, groups, first, left, walks, whole ? "the scene is complete" : "NOT complete", ms(begin - start),
- 	    ms(now() - begin)));
- }
- 
-@@ -1776,7 +1785,8 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
- 			return;
- 		}
- 	}
--	CompleteSceneForBake(m_context, input_info.stage, [&] { record(input_info, WalkOnly); });
-+	CompleteSceneForBake(m_context, input_info.stage, uint64_t {thread_group_x} * thread_group_y * thread_group_z,
-+	                     [&] { record(input_info, WalkOnly); });
- 	record(input_info, 0);
- 	if (sort_start && compute_module->info.shader_hash == SortCountPlan::Shader) {
- 		std::fprintf(stderr, "[sort-trial] frame=%" PRIu64 " start=%" PRIu64 " end=%" PRIu64
-@@ -2323,7 +2333,7 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
- 			return;
- 		}
- 	}
--	CompleteSceneForBake(m_context, input_info.stage, [&] { record(input_info, WalkOnly); });
-+	CompleteSceneForBake(m_context, input_info.stage, 0, [&] { record(input_info, WalkOnly); });
- 	record(input_info, 0);
- }
- 
 diff --git a/source/core/kyty/graphics/host_gpu/renderer/tableXpr.inc b/source/core/kyty/graphics/host_gpu/renderer/tableXpr.inc
 index 4df9f2e295c3945547795f6eee533c8245f6814d..85a79d6380d192a33fe3008f1d72eca92c205dfc 100644
 --- a/source/core/kyty/graphics/host_gpu/renderer/tableXpr.inc
