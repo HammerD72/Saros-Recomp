@@ -32,7 +32,7 @@ Graphics options cover gameplay FOV, anti-aliasing, scene texture filtering, ani
 
 | Profile | Behavior |
 | --- | --- |
-| Performance | Default at 1440p. Native FXAA, ray tracing disabled and standard performance detail. |
+| Performance | Default at 1440p. Native FXAA, screen-space reflections and standard performance detail. Ray tracing stays on for the indirect light that the game bakes after it has built an area. |
 | Fast | Adds the transient render-target refresh optimization at the same detail settings. |
 | Fast · reduced detail | Adds coarser Nanite geometry and lower scene detail. |
 | Classic | Uses the earlier renderer and display profile. Available at all resolutions and selected automatically at 720p. |

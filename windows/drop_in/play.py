@@ -599,8 +599,10 @@ def run_game(args, source, game, workspace, in_place):
         if clamp_bytes == pc_display.GPUMSG_CLAMP_OLD:
             canonical = guest_manifest(False, updated_framing)["Saros.exe"]
             pc_display.verified_title(play / "Saros.exe", size, canonical, patch_gpumsg=True)
+    # The profile's checksum: an installation whose profile was made by an older version of this kit gets the new one.
+    profile_pin = (build_performance_profile.PAKS | build_performance_profile.NATIVE_PAKS)[overlay]
     complete = (not regenerate and receipt.get("runtime") == build and
-                receipt.get("overlay", "selectable") == overlay and
+                receipt.get("overlay", "selectable") == overlay and receipt.get("profile") == profile_pin and
                 all((play / "libs" / name).is_file() for name in runtime["files"]) and
                 all((play / "app0" / rel).is_file() for rel in (DISPLAY, PROFILE, PAKS / "global.utoc")))
     if args.prepare_only and not args.check and complete:
@@ -626,7 +628,11 @@ def run_game(args, source, game, workspace, in_place):
     emit_progress(recomp_launcher, 0.70, "Staging game assets.")
     stage_assets(game, play / "app0", in_place, low, size)
     if not complete or args.check:
-        stamp.unlink(missing_ok=True)
+        if regenerate:
+            stamp.unlink(missing_ok=True)
+        else:
+            # Without these two an interrupted update repeats this step at the next start, but not the conversion of the game.
+            write_json(stamp, {key: value for key, value in receipt.items() if key not in ("runtime", "profile")})
         emit_progress(recomp_launcher, 0.85, f"Preparing the {profile} gameplay profile at {preset}.")
         repak = TOOLS / "repak.exe"
         with tempfile.TemporaryDirectory(dir=paks) as folder:
@@ -642,6 +648,7 @@ def run_game(args, source, game, workspace, in_place):
         install_host(play, host_files, optimized)
         write_json(stamp, {
             "runtime": build, "preset": preset, "size": list(size), "overlay": overlay,
+            "profile": profile_pin,
             "guest_framing": runtime.get("guest_framing"),
             "relinker_sha256": runtime.get("relinker_sha256"),
             "guest_manifest": digest(WINDOWS / "guest-files.json"),

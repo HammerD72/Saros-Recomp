@@ -18,8 +18,8 @@ PAKS = {
 }
 
 NATIVE_PAKS = {
-    "performance": "deaafc1b0ba811f5c51f753b76204fcfc2a2dc50f2dd8b069b13898dfe39663d",
-    "reduced-detail": "9cce7becdc6b0171eb50dfc7b041b4e664e426325c70e7ad0400e490a0a27683",
+    "performance": "ba03d72bd2547a93cfe1345ee0a8d5013d8eb9deff5ec3fc9e63845defb21c4d",
+    "reduced-detail": "b7f1a9b17a8aa7a7a0de48bb4569985331faaa59fe17d4dc27252aac534dc773",
 }
 REDUCED_GROUPS = {
     "sg.ViewDistanceQuality": "0", "sg.PostProcessQuality": "0", "sg.ShadingQuality": "0",
@@ -37,7 +37,10 @@ def native_profile(data, reduced):
                  "+CVars=r.DynamicRes.MinScreenPercentage=100\n"
                  "+CVars=r.DynamicRes.MaxScreenPercentage=100\n"
                  "+CVars=r.ScreenPercentage=100\n"
-                 "\n+CVars=r.RayTracing=0\n"
+                 # After it has built an area, the game bakes the area's indirect light with ray tracing and keeps the
+                 # screen black until that is done. With 0 here the bake never starts, and the screen stays black for
+                 # good at the first area after the prologue. The reflections stay in screen space (RTMode=0 below).
+                 "\n+CVars=r.RayTracing=1\n"
                  "\n+CVars=Hmq.VolFog.DownsampleShift=2\n"
                  "\n+CVars=Hmq.Reflections.Trace.Ssr.SampleCount=8\n"
                  "\n+CVars=r.VolumetricFog.GridPixelSize=32\n").encode("ascii")
