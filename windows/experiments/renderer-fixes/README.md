@@ -1,8 +1,8 @@
 # Renderer fixes after RC3
 
-Seventy-one patches for the performance renderer of [PC Kit v0.4.0 RC3](../pc-kit-rc3/README.md). They go after six kinds of reports: walls, characters or other things are missing or flicker, a low or uneven frame rate, the picture stops while the process stays open, the graphics device is lost, textures are missing or wrong, and crashes, most of them while loading. Others take away places where the renderer itself ends the game.
+Seventy-three patches for the performance renderer of [PC Kit v0.4.0 RC3](../pc-kit-rc3/README.md). They go after six kinds of reports: walls, characters or other things are missing or flicker, a low or uneven frame rate, the picture stops while the process stays open, the graphics device is lost, textures are missing or wrong, and crashes, most of them while loading. Others take away places where the renderer itself ends the game.
 
-**Status: built, checked, and tried at the start of the prologue on one PC** (Windows 11, i7-12700K, RTX 4070 SUPER). **Patches 51 to 71 are new and have hardly been played with.** The series builds with the documented toolchain and passes the renderer's ABI, visibility shader and shader generation checks. On December 27 to 29 the first 50 or fewer of them ran the game about 190 times, up to 22 minutes long, most of the time with the PS5's quality levels. All 71 together ran it 16 times, about two minutes each. What came up is described under [First runs in the game](#first-runs-in-the-game). Later parts of the game, long sessions and AMD cards have not been tried, and only one report is confirmed as gone by the player who made it: the character that vanished for a moment (40).
+**Status: built, checked, and tried at the start of the prologue on one PC** (Windows 11, i7-12700K, RTX 4070 SUPER). **Patches 51 to 73 are new.** They passed the tests that are described below, but nobody has played with them for long yet. The series builds with the documented toolchain and passes the renderer's ABI, visibility shader and shader generation checks. On December 27 to 29 the first 50 or fewer of them ran the game about 190 times, up to 22 minutes long, most of the time with the PS5's quality levels. The first 71 together ran it 22 times. All 73 ran it five times, once for 13 minutes. Four small points of 72 and 73 have changed since then. What came up is described under [First runs in the game](#first-runs-in-the-game). Later parts of the game and AMD cards have not been tried, and only one report is confirmed as gone by the player who made it: the character that vanished for a moment (40).
 
 | Patch | What it changes | Report | Setting for the old way |
 | --- | --- | --- | --- |
@@ -59,9 +59,9 @@ Seventy-one patches for the performance renderer of [PC Kit v0.4.0 RC3](../pc-ki
 
 Each setting goes into the kit's `windows/drop_in/performance-environment.json`, next to the other `KYTY_` settings. With them one build can be compared with and without each change.
 
-## Patches 51 to 71: repairs
+## Patches 51 to 73: repairs
 
-On December 29 all fifty patches were reviewed from the beginning. Some had gaps, and a few could do more harm than RC3 does, all of it in rare orders of events. Patches 51 and 53 to 64 repair that, and 67 to 71 what a review of these repairs found. 52, 65 and 66 are faults of RC3 that turned up on the way. **Take them only all together, after 01 to 50.** None of them has been matched to something on the screen.
+On December 29 all fifty patches were reviewed from the beginning. Some had gaps, and a few could do more harm than RC3 does, all of it in rare orders of events. Patches 51 and 53 to 64 repair that, 67 to 71 what a review of these repairs found, and 73 what the last ones did. 52, 65, 66 and 72 are faults of RC3 that turned up on the way. **Take them only all together, after 01 to 50.** Only 72 has been matched to something on the screen: bodies and other things that were dark and speckled from a few steps away ([#16](https://github.com/HammerD72/Saros-Recomp/issues/16)).
 
 | Patch | What it changes | Repairs | Setting for the old way |
 | --- | --- | --- | --- |
@@ -86,6 +86,8 @@ On December 29 all fifty patches were reviewed from the beginning. Some had gaps
 | [69](69-last-drawn-is-newest.patch) | When two images share an address, only the one that was drawn last counts as the newest | 55 | |
 | [70](70-load-stored-pictures.patch) | A picture that was stored in game memory is loaded into the buffers over it again, also where the GPU had written something long before | 58 | |
 | [71](71-old-buffers-spare-pictures.patch) | When video memory is very short, an old buffer that goes back to game memory no longer covers a picture that was stored there after it | 59 | |
+| [72](72-copies-reach-memory.patch) | When the game copies memory over a picture that only the GPU has, game memory gets the bytes too, and not only that picture. Without it a texture could lose its coarse sizes, the ones that are seen from a distance | RC3 | |
+| [73](73-last-reviews.patch) | Ten small corrections. For example, the small steps that the game takes after a light bake no longer wait for the GPU, which had cost 22 to 55 ms five times on one walk | 54, 56, 59, 65, 68, 69, 71 | |
 
 Two gaps stay. Neither was seen in the game:
 
@@ -104,6 +106,8 @@ Two gaps stay. Neither was seen in the game:
 The names that start with `r.` are variables of the game's engine. The kit's launcher sets such variables in `pc_settings.py`, they do not go into `performance-environment.json`.
 
 With all of this, a fixed walk through the first hall with a limit of 60 went from 54.2 to 60.0 frames per second, and its slowest second from 49 to 59. The game was allowed to draw 45 to 75 percent of the width and height there, before 50 to 100.
+
+**Patch 72, dark and speckled from a distance.** When Saros loads a larger version of a texture, the fine sizes come from a file, and the coarse ones, 64 KiB, are copied from the small version. If a picture that only the GPU has lay in the memory of the new texture, RC3 put the copy into that picture and nowhere else. But that picture was only another view of this memory, or left over from before. The texture itself was then made from game memory, and its sizes from 128x128 down were whatever had been there. Close by everything looked right, a few steps away it was dark and full of specks, for the whole session. It depended on what the memory had been used for, so some starts had it and others did not: 13 of 27, all of them with builds of this series. The code in RC3 is the same, but I have not looked for it there. In the last start a log of every copy showed five that went only into a picture, and the first three were for exactly the three textures that were broken. With the patch the bodies were lit as they should be in 3 of 3 runs. In the first of them the game made such a copy again, for one of the textures of these bodies, and none of the 52 textures in view was broken.
 
 **Patch 50, missing parts in a new area.** A pipeline is what the graphics driver makes out of the shaders of a draw. The renderer builds small ones at once. For large ones it waits up to 20 ms a frame, and then what is drawn with them is missing until they are ready (`KYTY_ASYNC_PIPELINES=1`). In RC3 four threads build them, and the compute shaders that are compiled ahead go first in their queue. Most of those are only faster versions of something that works without them, and the driver takes up to 1.6 seconds for one. So the pipelines of draws waited much longer than the driver needs for them, which is less than 0.1 seconds. With threads of their own, 266 draws were left out in a walk through the first hall with empty shader caches, instead of 2,411 to 2,860 in five runs without the patch. A thing that is missing for ten frames counts ten times.
 
@@ -149,7 +153,15 @@ Patches 16 and 19 close other gaps where old bytes could land on newer ones in g
 
 **A crash, mostly while loading, patch 44.** Six of these runs ended with "sceAgcWriteDataPatchSetAddressOrOffset: not a WRITE_DATA packet", five while loading and one in play. The game builds some blocks of commands twice. The first time it only wants to know how large they are, and all its threads write that trial into the same 2 KiB of the program's own memory. Nobody reads it, so on the console it does no harm when they write over each other. Here the runtime looks at a command before it puts an address into it, and ends the game when another thread has just put a different one in its place. The record of the last crash, which patch 37 saves, showed exactly that: a sound block of commands on the thread's stack, and that it had just been copied to the shared memory. The renderer has no part in this, so RC3 should have it too. With patch 44 each thread has its own memory. In the first 68 starts with it, two threads were there within the same microsecond 50 times, and none of them crashed.
 
-**All 71 patches.** A build with all of them and the shader preparation of #11 ran 16 times on December 29, with no crash, no freeze and no lost device. In one of these runs the game went on to the first area after the prologue with ray tracing on. The light bake there took about 12 seconds, and the log says that the scene was complete before it began. The laser gates, a long session and a full card have not been tried with this build yet.
+**All 73 patches.** On the evening of December 29 a build with all of them and the shader preparation of #11 went through five tests, at 3440x1440 with the PS5's quality levels and ray tracing on. There was no crash, no freeze and no lost device.
+
+- **Flicker.** Every frame was recorded, 39 seconds standing and 43 seconds on a walk. No body vanished. Standing, nothing flickered at all. On the walk, where shots and a shield light up the hall, 60 flashes were counted, before these patches 70.
+- **Laser gate.** 60 frames per second at every resolution, and no glow beside its place.
+- **A card with little memory.** With 6.5 GB allowed, two walks, 25 seconds at the full resolution and the level begun anew twice. Nothing was missing. The walks ran at 58 and 53 frames per second.
+- **Long session.** Nine walks through the first hall in 13 minutes, the level begun anew before each. Each ran at 56 to 58 frames per second, and memory did not grow.
+- **Light bake after the prologue.** The game went on after 13 seconds. But the bake did not wait for the whole scene (65), because a limit in 73 was too high. That is corrected, and so are three small points that a review of 72 and 73 found. The corrected build passes all checks without the game, but it has not run in it yet.
+
+Frame rates below 60 are the price of ray tracing, which the game needs to get past the prologue ([#13](https://github.com/HammerD72/Saros-Recomp/pull/13)). Without it the same walk holds 60.
 
 **A crash that is no fault of the renderer.** The game crashed in its own code when a test switched `r.VolumetricFog` on while it was running. A normal start does not do that.
 
@@ -164,7 +176,7 @@ Patches 16 and 19 close other gaps where old bytes could land on newer ones in g
 
 3. Run `build.py`, `check.py` and `check_shader.py` as described there, and use the resulting `build/kyty_gpu.prx` as the performance renderer.
 
-If you apply all of them in order, you need not care. For single ones: 01 before 07; 02 and 09 before 13; 03 and 04 before 06; 01, 07 and 08 before 16; 13 before 23; 16 before 17; 04 and 25 before 26; 06 before 28; 19 before 34; 34 before 36; 01, 07, 08 and 16 before 38; 26 before 39; 21 before 40; 05 and 29 before 45; 21 before 46; 04 and 17 before 47; 26 and 42 before 49. Do not use 09 without 45. 51 to 71 go on top of all of these, and only all together. The others do not depend on each other. 07 needs 01 because it waits for the thread that 01 keeps from getting stuck.
+If you apply all of them in order, you need not care. For single ones: 01 before 07; 02 and 09 before 13; 03 and 04 before 06; 01, 07 and 08 before 16; 13 before 23; 16 before 17; 04 and 25 before 26; 06 before 28; 19 before 34; 34 before 36; 01, 07, 08 and 16 before 38; 26 before 39; 21 before 40; 05 and 29 before 45; 21 before 46; 04 and 17 before 47; 26 and 42 before 49. Do not use 09 without 45. 51 to 73 go on top of all of these, and only all together. The others do not depend on each other. 07 needs 01 because it waits for the thread that 01 keeps from getting stuck.
 
 ## What to send with a report
 
