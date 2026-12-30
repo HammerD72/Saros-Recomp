@@ -194,10 +194,11 @@ class LauncherCompatibility(unittest.TestCase):
             values = pc_settings.load(root)
             self.assertEqual(values["input", "prompts"], "default")
 
-            packed_entries = []
+            packed_entries, profiles = [], []
             def fake_pack(cmd, **kwargs):
                 packed_root = Path(cmd[-2])
                 packed_entries.extend(str(p.relative_to(packed_root).as_posix()) for p in packed_root.rglob("*") if p.is_file())
+                profiles.append((packed_root / pc_settings.ENTRY).read_bytes())
                 Path(cmd[-1]).write_bytes(b"pak")
 
             with (patch.object(pc_settings.subprocess, "check_output", return_value=b"[SarosNativeFXAA DeviceProfile]\r\n"),
@@ -206,6 +207,15 @@ class LauncherCompatibility(unittest.TestCase):
                 self.assertEqual(pak_run.call_count, 1)
                 self.assertNotIn(prompt_icons.ENTRY, packed_entries)
                 self.assertEqual(packed_entries, [pc_settings.ENTRY])
+
+                # Aim assist is off with the mouse unless the player wants it, and never touched with a controller.
+                self.assertEqual(profiles[0].count(b"+CVars=AimAssist.Active=0"), 1)
+                wanted = values | {("input", "mouse_aim_assist"): "on"}
+                for chosen, mouse in ((wanted, True), (values, False), (wanted, False)):
+                    destination.unlink()
+                    pc_settings.build_pak("repak.exe", "orig.pak", "profile.pak", destination, chosen, controls, mouse, (3440, 1440))
+                    self.assertNotIn(b"AimAssist", profiles[-1])
+                self.assertEqual(len(profiles), 4)
 
     def test_resized_title_checks_every_other_byte(self):
         with tempfile.TemporaryDirectory() as temp, patch.object(pc_display, "SIZE_WORDS", (7, 17)):

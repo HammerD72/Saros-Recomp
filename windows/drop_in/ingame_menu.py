@@ -75,7 +75,7 @@ TAB_SPECS = [
     ("DISPLAY", "Display", ["mode", "preset", "refresh_rate", "vsync", "frame_limit", "language"]),
     ("GRAPHICS", "Graphics", ["fov", "anti_aliasing", "texture_filter", "anisotropic", "shadows", "ambient_occlusion"]),
     ("EFFECTS", "Effects", ["screen_shake", "motion_blur", "bloom", "depth_of_field", "film_grain", "chromatic_aberration", "vignette", "lens_flare"]),
-    ("CONTROLS", "Controls", ["mouse_look", "mouse_sensitivity", "prompts"]),
+    ("CONTROLS", "Controls", ["mouse_look", "mouse_aim_assist", "mouse_sensitivity", "prompts"]),
     ("KEY BINDINGS", "Key bindings", None),
 ]
 
@@ -101,6 +101,7 @@ DESCRIPTIONS = {
     "vignette": "Toggle screen-corner vignette darkening.",
     "lens_flare": "Toggle bright light source lens flare streaks.",
     "mouse_look": "Choose direct mouse camera rotation or virtual right-stick emulation.",
+    "mouse_aim_assist": "Keep the game's aim assist while the launcher's camera input is Mouse and keyboard. Off also applies to a controller used in that mode. With Controller as the camera input the game's own settings decide.",
     "mouse_sensitivity": "Scale mouse camera look speed relative to your input configuration.",
     "prompts": "Choose whether on-screen button prompts switch automatically between keyboard/mouse and controller input, or stay locked to one device.",
 }
