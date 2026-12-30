@@ -73,7 +73,7 @@ FLAG_RESTART = 2
 
 TAB_SPECS = [
     ("DISPLAY", "Display", ["mode", "preset", "refresh_rate", "vsync", "frame_limit", "language"]),
-    ("GRAPHICS", "Graphics", ["fov", "detail", "anti_aliasing", "texture_filter", "anisotropic", "shadows", "ambient_occlusion"]),
+    ("GRAPHICS", "Graphics", ["fov", "detail", "upscaling", "anti_aliasing", "texture_filter", "anisotropic", "shadows", "ambient_occlusion"]),
     ("EFFECTS", "Effects", ["screen_shake", "motion_blur", "bloom", "depth_of_field", "film_grain", "chromatic_aberration", "vignette", "lens_flare"]),
     ("CONTROLS", "Controls", ["mouse_look", "mouse_sensitivity", "prompts"]),
     ("KEY BINDINGS", "Key bindings", None),
@@ -88,7 +88,8 @@ DESCRIPTIONS = {
     "language": "Select the default console language for menus, subtitles, and voice dialogue. All 12 bundled voice packs can also be switched under Pause > Settings > Audio.",
     "fov": "Adjust the horizontal gameplay camera field of view in degrees. Slide all the way left for the default game camera.",
     "detail": "Like the PS5 shows its fog, shadows and light, and draws fewer pixels for a moment when a scene gets heavy. Fast leaves most of that out for a higher frame rate.",
-    "anti_aliasing": "Select edge smoothing and temporal upsampling method.",
+    "upscaling": "How the picture is brought to the size of the screen. With NVIDIA DLSS the game always draws the same number of pixels. Quality draws more of them than Performance.",
+    "anti_aliasing": "Select edge smoothing and temporal upsampling method. It has no effect together with NVIDIA DLSS.",
     "texture_filter": "Override texture magnification and mipmap filtering on world and character surfaces.",
     "anisotropic": "Improve clarity of textures viewed at shallow angles.",
     "shadows": "Set overall shadow map and Virtual Shadow Map detail quality.",
@@ -112,8 +113,9 @@ ACTIONS = dict(controls_dialog.ACTIONS)
 
 
 class Menu:
-    def __init__(self, kit, play, size):
+    def __init__(self, kit, play, size, dlss=False):
         self.kit, self.play, self.size = Path(kit), Path(play), size
+        self.dlss = dlss  # this run uses it, and it only works together with the game's temporal smoothing
         self.controls = self.play / "anyps5-input.ini"
         self.launch_values = pc_settings.load(kit)
         self.defaults = None
@@ -136,9 +138,12 @@ class Menu:
             return label, choices, value, True, False
         option = OPTIONS[key]
         value = pc_settings.load(self.kit)[option.section, key]
-        restart = False if key in LIVE_CHANNEL else (not pc_settings.is_live(option) or key == "frame_limit")
+        restart = False if key in LIVE_CHANNEL else (not self.applies_live(option) or key == "frame_limit")
         modified = value != option.default
         return option.label, option.choices, value, restart, modified
+
+    def applies_live(self, option):
+        return pc_settings.is_live(option) and not (self.dlss and option.key == "anti_aliasing")
 
     def change(self, key, new):
         _, choices, value, _, _ = self.setting(key)
@@ -159,7 +164,7 @@ class Menu:
         after[option.section, key] = new
         pc_settings.save(self.kit, after)
         pc_settings.write_input(self.controls, after)
-        if pc_settings.is_live(option):
+        if self.applies_live(option):
             exe = (self.play / "Saros.exe").resolve()
             _, pid = game_window(exe)
             if pid:
@@ -341,8 +346,8 @@ def _encode_utf16(text, units):
     return data.ljust(units * 2, b"\0")
 
 
-def watch(kit, play, stop, size, channel):
-    menu = Menu(kit, play, size)
+def watch(kit, play, stop, size, channel, dlss=False):
+    menu = Menu(kit, play, size, dlss)
     handled = 0
     while not stop.wait(.012):
         sequence, kind, row, arg = struct.unpack_from("<4i", channel)

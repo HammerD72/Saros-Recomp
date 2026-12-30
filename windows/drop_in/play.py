@@ -546,6 +546,20 @@ def run_game(args, source, game, workspace, in_place):
     profile = resolve_profile(args.profile or config.get("display", "profile", fallback="auto"), low, runtime)
     if profile in ("classic", "reduced-detail"):  # these are for speed, or for cards that cannot do more
         chosen["graphics", "detail"] = "fast"
+    dlss = None
+    if chosen["graphics", "upscaling"] in pc_settings.DLSS:
+        problem = "the classic profile cannot use it" if profile == "classic" else pc_settings.dlss_problem(KIT)
+        if not problem:
+            dlss = pc_settings.dlss_folder(KIT, workspace)
+            if dlss is None:
+                problem = 'neither the graphics driver nor the folder "dlss" has the file nvngx_dlss.dll'
+        if problem:
+            print(f"NVIDIA DLSS is not used: {problem}. The game uses its own upscaler.", flush=True)
+            chosen["graphics", "upscaling"] = "default"
+        elif (chosen["graphics", "detail"] == "ps5" and
+              pc_settings.DLSS[chosen["graphics", "upscaling"]] > pc_settings.most_percent(size, pc_settings.card_memory())):
+            print("This may need more memory than the graphics card has. If the frame rate falls and stays low, choose a DLSS "
+                  "mode that draws fewer pixels.", flush=True)
     chosen = pc_settings.with_defaults(chosen)
     optimized = profile != "classic"
     overlay = "reduced-detail" if profile == "reduced-detail" else "performance" if optimized else "selectable"
@@ -684,6 +698,8 @@ def run_game(args, source, game, workspace, in_place):
     groups = dict(build_performance_profile.REDUCED_GROUPS) if profile == "reduced-detail" else {}
     groups.update(pc_settings.applied(chosen, "group"))
     environment.update(pc_settings.applied(chosen, "env"))
+    if dlss:
+        environment["KYTY_DLSS_FOLDER"] = str(dlss)
     environment.update(ANYPS5_INPUT_WATCH="1")
     environment.setdefault("SAROS_DISPLAY_HZ", "0")
     rate = pc_settings.high_vblank(chosen["display", "frame_limit"], size)
@@ -738,7 +754,7 @@ def run_game(args, source, game, workspace, in_place):
         name, channel = ingame_menu.create_channel()
         environment["SAROS_NATIVE_MENU"] = name
         closed = threading.Event()
-        watcher = threading.Thread(target=ingame_menu.watch, args=(cfg_dir, play, closed, size, channel), daemon=True)
+        watcher = threading.Thread(target=ingame_menu.watch, args=(cfg_dir, play, closed, size, channel, dlss is not None), daemon=True)
         watcher.start()
     try:
         with (workspace / "last-game.log").open("w", encoding="utf-8") as log:

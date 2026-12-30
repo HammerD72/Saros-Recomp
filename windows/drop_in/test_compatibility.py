@@ -4,6 +4,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shutil
 import stat
 import struct
 import subprocess
@@ -701,6 +702,71 @@ with mounted_archive(*map(Path, sys.argv[2:])):
             self.assertEqual(read[b"r.Example"], b"2")
             self.assertTrue(result.endswith(b"[Another]\r\nKey=1\r\n"))
 
+    def test_dlss_draws_the_same_number_of_pixels_all_the_time(self):
+        values = {(option.section, option.key): option.default for option in pc_settings.OPTIONS}
+        self.assertNotIn("KYTY_PSSR_UPSCALER", pc_settings.applied(values, "env"))
+        for detail in ("ps5", "fast"):
+            values["graphics", "detail"] = detail
+            values["graphics", "anti_aliasing"] = "fxaa"
+            for mode, percent in (("dlss-quality", 67), ("dlss-balanced", 58), ("dlss-performance", 50), ("dlaa", 100)):
+                values["graphics", "upscaling"] = mode
+                env = pc_settings.applied(values, "env")
+                self.assertEqual((env["KYTY_TRINITY"], env["KYTY_PSSR_UPSCALER"]), ("1", "DLSS"))
+                self.assertEqual(pc_settings.resolution(values, (3440, 1440), 12 * 2 ** 30), [
+                    "r.DynamicRes.OperationMode=0", f"r.DynamicRes.MinScreenPercentage={percent}",
+                    f"r.DynamicRes.MaxScreenPercentage={percent}", f"r.ScreenPercentage={percent}"])
+                self.assertFalse(pc_settings.draws_every_pixel(values))
+                smoothing = [line for line in pc_settings.applied(values, "cvar") if line.startswith("r.AntiAliasingMethod=")]
+                self.assertEqual(smoothing[-1], "r.AntiAliasingMethod=4")  # DLSS only works with the game's temporal smoothing
+                self.assertEqual(pc_settings.with_defaults(dict(values))["display", "frame_limit"], "60" if detail == "ps5" else "default")
+
+    def test_dlss_is_only_tried_where_it_can_run(self):
+        with tempfile.TemporaryDirectory() as folder:
+            library = Path(folder) / "runtime/libs/libScePsml_debug.prx"
+            library.parent.mkdir(parents=True)
+            with patch.object(pc_settings, "cards", return_value=[("Intel(R) UHD Graphics", 0), ("NVIDIA GeForce RTX 4070 SUPER", 12 * 2 ** 30)]):
+                self.assertIn("library", pc_settings.dlss_problem(folder))  # not there at all
+                library.write_bytes(b"the library that a kit has at first")
+                self.assertIn("library", pc_settings.dlss_problem(folder))
+                library.write_bytes(b"... KytyUpscalerReady ...")
+                self.assertIsNone(pc_settings.dlss_problem(folder))
+                self.assertEqual(pc_settings.card_memory(), 12 * 2 ** 30)
+            for others in ([], [("AMD Radeon RX 7900 XT", 20 * 2 ** 30)], [("NVIDIA GeForce GTX 1080 Ti", 11 * 2 ** 30)]):
+                with patch.object(pc_settings, "cards", return_value=others):
+                    self.assertIn("RTX", pc_settings.dlss_problem(folder))
+
+    def test_smoothing_waits_for_the_next_start_while_dlss_runs(self):
+        with tempfile.TemporaryDirectory() as folder:
+            smoothing = ingame_menu.OPTIONS["anti_aliasing"]
+            self.assertTrue(ingame_menu.Menu(folder, folder, (3440, 1440)).applies_live(smoothing))
+            menu = ingame_menu.Menu(folder, folder, (3440, 1440), dlss=True)
+            self.assertFalse(menu.applies_live(smoothing))
+            self.assertTrue(menu.applies_live(ingame_menu.OPTIONS["bloom"]))
+            self.assertTrue(menu.setting("anti_aliasing")[3])  # shown as needing a restart
+
+    def test_dlss_takes_the_players_file_first_and_then_the_newest_of_the_driver(self):
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {"ProgramData": str(Path(folder) / "data")}):
+            kit, workspace, versions = Path(folder) / "kit", Path(folder) / "work", Path(folder) / "data/NVIDIA/NGX/models/dlss/versions"
+            self.assertIsNone(pc_settings.dlss_folder(kit, workspace))
+            for version, name, content in (("131599", "160_E658700.bin", b"old"), ("20317696", "160_E658700.bin", b"newest"),
+                                           ("20317699", "160_B9CF688.bin", b"made for one other program")):
+                model = versions / version / "files" / name
+                model.parent.mkdir(parents=True)
+                model.write_bytes(content)
+            found = pc_settings.dlss_folder(kit, workspace)
+            self.assertEqual((found, (found / "nvngx_dlss.dll").read_bytes()), (workspace / "dlss", b"newest"))
+            before = (found / "nvngx_dlss.dll").stat().st_ino
+            self.assertEqual((pc_settings.dlss_folder(kit, workspace) / "nvngx_dlss.dll").stat().st_ino, before)  # copied only once
+            (versions / "20317696/files/160_E658700.bin").write_bytes(b"a newer driver")
+            self.assertEqual((pc_settings.dlss_folder(kit, workspace) / "nvngx_dlss.dll").read_bytes(), b"a newer driver")
+            with patch.object(pc_settings.shutil, "copy2", side_effect=OSError("disk full")):
+                (versions / "20317696/files/160_E658700.bin").write_bytes(b"one more")
+                self.assertEqual((pc_settings.dlss_folder(kit, workspace) / "nvngx_dlss.dll").read_bytes(), b"a newer driver")
+                self.assertIsNone(pc_settings.dlss_folder(kit, Path(folder) / "elsewhere"))
+            (kit / "dlss").mkdir(parents=True)
+            (kit / "dlss/nvngx_dlss.dll").write_bytes(b"own")
+            self.assertEqual(pc_settings.dlss_folder(kit, workspace), kit / "dlss")
+
     def test_recomplauncher_wrong_input_and_already_built_protocol(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
@@ -800,7 +866,7 @@ with mounted_archive(*map(Path, sys.argv[2:])):
                   patch.object(play.build_display_profile, "build", side_effect=fake_build_display),
                   patch.object(play.build_performance_profile, "build", side_effect=fake_build_perf),
                   patch.object(play, "install_host", side_effect=fake_install_host),
-                  patch.object(play.pc_settings, "build_pak"),
+                  patch.object(play.pc_settings, "build_pak") as pak_mock,
                   patch.object(play, "launch", side_effect=fake_launch),
                   patch.object(play.pc_display, "display_size", return_value=(2560, 1440))):
                 # First prepare-only run builds everything and prints progress 1 Ready to play.
@@ -850,6 +916,32 @@ with mounted_archive(*map(Path, sys.argv[2:])):
                 self.assertIn(str(workspace / "cache"), env_out["ANYPS5_SHADER_CACHE_DIR"])
                 self.assertIn(str(workspace / "cache"), env_out["__GL_SHADER_DISK_CACHE_PATH"])
                 self.assertEqual(env_out["__GL_SHADER_DISK_CACHE_SIZE"], "4294967296")
+
+                # DLSS: the resolution in the pak, the environment and the message always go together.
+                (workspace / "settings.ini").write_text("[graphics]\nupscaling = dlss-quality\n", encoding="utf-8")
+                library = kit / "runtime" / "libs" / "libScePsml_debug.prx"
+                model = root / "data/NVIDIA/NGX/models/dlss/versions/20317696/files/160_E658700.bin"
+                model.parent.mkdir(parents=True)
+                rtx = [("NVIDIA GeForce RTX 4070 SUPER", 12 * 2 ** 30)]
+                for profile, has_library, has_model, cards, runs in (
+                        ("performance", False, True, rtx, False), ("performance", True, False, rtx, False),
+                        ("performance", True, True, [], False), ("classic", True, True, rtx, False),
+                        ("performance", True, True, rtx, True)):
+                    library.write_bytes(b"KytyUpscalerReady" if has_library else b"the kit's own")
+                    model.write_bytes(b"model") if has_model else model.unlink(missing_ok=True)
+                    shutil.rmtree(workspace / "dlss", ignore_errors=True)
+                    args.profile = profile
+                    out = io.StringIO()
+                    with (patch.object(sys, "stdout", out), patch.object(play.pc_settings, "cards", return_value=cards),
+                          patch.dict(os.environ, {"ProgramData": str(root / "data")})):
+                        self.assertEqual(play.run(args), 0)
+                    case, env_out, chosen = (profile, has_library, has_model, cards), captured_launch["env_overrides"], pak_mock.call_args.args[4]
+                    self.assertEqual(chosen["graphics", "upscaling"], "dlss-quality" if runs else "default", case)
+                    for name, value in (("KYTY_TRINITY", "1"), ("KYTY_PSSR_UPSCALER", "DLSS"), ("KYTY_DLSS_FOLDER", str(workspace / "dlss"))):
+                        self.assertEqual(env_out.get(name), value if runs else None, case)
+                    self.assertEqual("NVIDIA DLSS is not used: " in out.getvalue(), not runs, case)
+                    for line in out.getvalue().splitlines():
+                        self.assertFalse("DLSS" in line and line.startswith(("progress", "wrong-input")), line)
 
             # Verify run_milestone preserves user-provided ANYPS5_LANGUAGE from os.environ when not overridden.
             seen_env = {}

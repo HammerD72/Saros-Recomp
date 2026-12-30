@@ -4,6 +4,7 @@ import ctypes
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import tempfile
 
@@ -25,6 +26,10 @@ class Option:
 def cvar(*lines):
     return {"cvar": list(lines)}
 
+
+# DLSS in place of the game's own upscaler: how much of the screen's width and height the game draws. It stays the same all the
+# time, so the picture never gets softer in a heavy scene. The names and sizes are NVIDIA's.
+DLSS = {"dlss-quality": 67, "dlss-balanced": 58, "dlss-performance": 50, "dlaa": 100}
 
 OPTIONS = [
     Option("display", "vsync", "Vertical sync", {"off": "Off", "on": "On"},
@@ -72,6 +77,11 @@ OPTIONS = [
            {"default": "Automatic", "fxaa": "FXAA", "taa": "Temporal (TAA)", "tsr": "Temporal super resolution (TSR)", "off": "Off"},
            {"fxaa": cvar("r.AntiAliasingMethod=1"), "taa": cvar("r.AntiAliasingMethod=2"), "tsr": cvar("r.AntiAliasingMethod=4"),
             "off": cvar("r.AntiAliasingMethod=0")}),
+    # The game's upscaler plugin for the PS5 Pro only works together with its temporal smoothing, so this comes after that choice.
+    Option("graphics", "upscaling", "Upscaling",
+           {"default": "Game's own", "dlss-quality": "NVIDIA DLSS Quality", "dlss-balanced": "NVIDIA DLSS Balanced",
+            "dlss-performance": "NVIDIA DLSS Performance", "dlaa": "NVIDIA DLAA (every pixel)"},
+           {mode: {"env": {"KYTY_TRINITY": "1", "KYTY_PSSR_UPSCALER": "DLSS"}, **cvar("r.AntiAliasingMethod=4")} for mode in DLSS}),
     Option("graphics", "shadows", "Shadow quality",
            {"default": "Profile default", "0": "Low", "1": "Medium", "2": "High", "3": "Highest"},
            {level: {"group": {"sg.ShadowQuality": level}} for level in "0123"}),
@@ -281,33 +291,86 @@ def high_vblank(limit, size):
 
 
 def draws_every_pixel(values):
+    if values["graphics", "upscaling"] in DLSS:
+        return False
     return values["graphics", "detail"] != "ps5"
+
+
+def dlss_problem(kit):
+    """What keeps DLSS from running here, or None. The game's resolution is fixed with DLSS, so it should not be tried in vain."""
+    try:
+        library = (Path(kit) / "runtime/libs/libScePsml_debug.prx").read_bytes()
+    except OSError:
+        library = b""
+    if b"KytyUpscalerReady" not in library:
+        return "this kit does not have the library for it"
+    if not any("RTX" in name for name, _ in cards()):
+        return "it needs a GeForce RTX card"
+    return None
+
+
+def dlss_folder(kit, workspace):
+    """The folder with NVIDIA's nvngx_dlss.dll, or None. A file that the player has put into the kit's folder "dlss" comes first.
+    Otherwise the newest one that the graphics driver keeps for programs that bring none of their own; its name there is not
+    the one that programs ask for, so it is copied once. Nothing is downloaded."""
+    name = "nvngx_dlss.dll"
+    own = Path(kit) / "dlss"
+    if (own / name).is_file():
+        return own
+    target = Path(workspace) / "dlss" / name
+    root = Path(os.environ.get("ProgramData", r"C:\ProgramData")) / "NVIDIA/NGX/models/dlss/versions"
+    try:
+        kept = [(int(model.parent.parent.name), model) for model in root.glob("*/files/*_E658700.bin") if model.parent.parent.name.isdigit()]
+        if kept:
+            model = max(kept)[1]
+            new, old = model.stat(), target.stat() if target.is_file() else None
+            if old is None or old.st_size != new.st_size or abs(old.st_mtime - new.st_mtime) > 2:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as stream:
+                    temporary = Path(stream.name)
+                try:
+                    shutil.copy2(model, temporary)
+                    os.replace(temporary, target)
+                finally:
+                    temporary.unlink(missing_ok=True)
+    except OSError as error:  # a full disk, or the driver is just writing a newer one: the copy of the last time still does
+        print(f"NVIDIA's DLSS file could not be copied: {error}", flush=True)
+    return target.parent if target.is_file() else None
 
 
 def with_defaults(values):
     """The preset runs at up to 120 FPS. The PS5 look costs more, so its preset is a steady 60."""
-    if not draws_every_pixel(values) and values["display", "frame_limit"] == "default":
+    if values["graphics", "detail"] == "ps5" and values["display", "frame_limit"] == "default":
         values["display", "frame_limit"] = "60"
     return values
 
 
-def card_memory():
-    """Bytes of memory on the largest graphics card, or 0 where Windows does not tell."""
-    most = 0
+def cards():
+    """The name of every graphics card that Windows lists, and its memory in bytes (0 where Windows does not tell)."""
+    found = []
     try:
         import winreg
-        cards = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, CARDS)
+        root = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, CARDS)
     except (ImportError, OSError):
-        return 0
-    with cards:
-        for index in range(winreg.QueryInfoKey(cards)[0]):
+        return found
+    with root:
+        for index in range(winreg.QueryInfoKey(root)[0]):
             try:
-                with winreg.OpenKey(cards, winreg.EnumKey(cards, index)) as card:
-                    size = winreg.QueryValueEx(card, "HardwareInformation.qwMemorySize")[0]
+                with winreg.OpenKey(root, winreg.EnumKey(root, index)) as card:
+                    name = str(winreg.QueryValueEx(card, "DriverDesc")[0])
+                    try:
+                        size = winreg.QueryValueEx(card, "HardwareInformation.qwMemorySize")[0]
+                    except OSError:
+                        size = 0
             except OSError:
                 continue
-            most = max(most, size if isinstance(size, int) else int.from_bytes(size, "little"))
-    return most
+            found.append((name, size if isinstance(size, int) else int.from_bytes(size, "little")))
+    return found
+
+
+def card_memory():
+    """Bytes of memory on the largest graphics card, or 0 where Windows does not tell."""
+    return max((size for _, size in cards()), default=0)
 
 
 def most_percent(size, memory):
@@ -325,6 +388,10 @@ def resolution(values, size=(1920, 1080), memory=0):
     lower limit) and what the card has memory for, to hold the chosen frame rate. It aims for a tenth less time than a frame may take, because
     a cap and a target at the same rate leave nothing for the frames that take a little longer. Every change makes one frame
     longer, so it may raise the resolution once a second at most, and only by 5 percent or more. It still goes down at once."""
+    fixed = DLSS.get(values["graphics", "upscaling"])
+    if fixed:
+        return ["r.DynamicRes.OperationMode=0", f"r.DynamicRes.MinScreenPercentage={fixed}",
+                f"r.DynamicRes.MaxScreenPercentage={fixed}", f"r.ScreenPercentage={fixed}"]
     if draws_every_pixel(values):
         return ["r.DynamicRes.MinScreenPercentage=100", "r.DynamicRes.MaxScreenPercentage=100", "r.ScreenPercentage=100"]
     limit = values["display", "frame_limit"]

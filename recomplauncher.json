@@ -240,6 +240,21 @@
       "defaults": { "graphics/detail": "ps5" }
     },
     {
+      "id": "upscaling",
+      "label": "Upscaling",
+      "help": "How the picture is brought to the size of the screen. NVIDIA DLSS needs a GeForce RTX card. With it the game always draws the same number of pixels.",
+      "group": "Graphics",
+      "in": "settings",
+      "choices": [
+        { "label": "Game's Own", "set": { "graphics/upscaling": "default" } },
+        { "label": "NVIDIA DLSS Quality", "set": { "graphics/upscaling": "dlss-quality" } },
+        { "label": "NVIDIA DLSS Balanced", "set": { "graphics/upscaling": "dlss-balanced" } },
+        { "label": "NVIDIA DLSS Performance", "set": { "graphics/upscaling": "dlss-performance" } },
+        { "label": "NVIDIA DLAA", "set": { "graphics/upscaling": "dlaa" } }
+      ],
+      "defaults": { "graphics/upscaling": "default" }
+    },
+    {
       "id": "anti_aliasing",
       "label": "Anti-Aliasing",
       "help": "Edge smoothing method.",
