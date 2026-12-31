@@ -70,8 +70,26 @@ Without the game, on a Core i7-12700K with an RTX 4070 SUPER (driver 621.47), ve
 - **Threads:** 18 instead of 10 threads needed 79 instead of 94 seconds, and 0.8 GB more memory.
 - **A new kit with the same shaders:** 3.3 seconds with today's list. The driver has them all by then.
 - **Space after 30 seconds:** the launcher could go on 0.2 seconds later. 1,548 shaders and 219 pipelines were kept, and the next start prepared the rest in 76 seconds.
-- **The list today:** 3,646 shaders and 1,386 graphics pipelines. The last 263 and 236 came on December 31, from play in Shattered Rise and up to the first boss. Before that, one session of two minutes there waited 2.9 seconds in all for shaders, 0.34 seconds for the slowest. 794 entries from the other port's list were in a form that this renderer never asks for, so they were removed. 158 that our own runs recorded were added. Preparing the list of December 28 with empty caches took 88 seconds and 2.9 GB of memory.
-- **Left out:** 62 shaders of the longer list. Their code is not in the files of this version of the game.
+- **The list today:** 3,782 shaders and 1,430 graphics pipelines, 136 and 44 of them [predicted](#predicted-entries). With empty caches it takes 97 seconds, and nothing fails. 263 shaders and 236 pipelines came on December 31, from play in Shattered Rise and up to the first boss. Before that, one session of two minutes there waited 2.9 seconds in all for shaders, 0.34 seconds for the slowest. 794 entries from the other port's list were in a form that this renderer never asks for, so they were removed. 158 that our own runs recorded were added. Preparing the list of December 28 with empty caches took 88 seconds and 2.9 GB of memory.
+- **Left out:** 74 shaders of the longer list. Their code is not in the files of this version of the game.
+
+## Predicted entries
+
+Most of what an area still lacks is not new. It is a known shader or pipeline in another form. Two of these forms can be told in advance:
+
+- **Compute shaders whose empty slot is filled later.** When a texture is missing, the renderer builds the shader for an empty slot. When the game puts a texture with whole numbers there, that is another form. Shaders of one family have the same slots at the end, so what happened to one of them happens to its relatives. A form is predicted when at least two relatives, and a tenth of all shaders with these slots, have it.
+- **Pipelines that draw into a scene picture of 16 bits a channel.** The list knew many pipelines only with the packed format of 11, 11 and 10 bits. The state is the same otherwise.
+
+To test the rules, they got the list as it was before December 31, and the shaders and pipelines that were needed later were the answer:
+
+| | Predicted | Needed later | Share of all that was needed |
+| --- | ---: | ---: | ---: |
+| Compute shaders | 166 | 34 | 34 of 142 |
+| Graphics pipelines | 131 | 89 | 89 of 236 |
+
+One session had waited 2.66 seconds for single shaders that took 0.1 seconds or more. 1.87 seconds of that were predicted ones. What did not work: buffers in place of textures, pixel shaders by the first rule (19 of 296 pipelines), and new combinations of known parts (25 of 4,478).
+
+Shaders that no list has seen in any form cannot be told this way. They are still built when the game first needs them. The predicted entries have been built without the game. No session has been played with them yet.
 
 ## Build
 
