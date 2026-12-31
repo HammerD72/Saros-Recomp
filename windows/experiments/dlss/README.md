@@ -43,17 +43,17 @@ DLSS: mode 1, 1720x720 to 2000x840 up to 3440x1440
 
 ## Measured
 
-Frames per second with a limit of 60, on an RTX 4070 SUPER at 3440x1440, with the PS5's quality levels, ray tracing on and patches 01 to 77. "First view" is the hall right after the prologue begins, the heaviest place of the test, and the walk goes through that hall. One run each, two for the last row:
+Frames per second with a limit of 60, on an RTX 4070 SUPER at 3440x1440, with the PS5's quality levels, ray tracing on and patches 01 to 77. The first two columns are 48 seconds of running and full turns through the rubble at the very start of a new game, one run each. Fights are not in it. The last column is the heaviest view found so far.
 
-| | First view, average | Walk, average | Walk, slowest second |
+| | Start of the game, average | Slowest second | Hall after the prologue begins, standing |
 |---|---|---|---|
-| Game's own upscaler, fixed 58 percent | 55.7 | 58.7 | 50 |
-| DLSS Balanced, fixed 58 percent | 57.8 | 59.1 | 53 |
-| Game's own upscaler, 50 to 75 percent, chosen by the game | 54.7 and 56.7 | 59.3 and 59.2 | 53 |
+| DLSS Balanced, fixed 58 percent | 60.0 | 59 | 57.8 |
+| Game's own upscaler, fixed 58 percent | 59.8 | 58 | 55.7 |
+| DLSS Quality, fixed 67 percent | 56.9 | 52 | |
+| Game's own upscaler, fixed 67 percent | 53.4 | 49 | |
+| Game's own upscaler, 50 to 75 percent, chosen by the game | 59.9 | 59 | 54.7 and 56.7 |
 
-DLSS Quality ran before patch 77, at 49.5, 56.9 and 46. Balanced had 53.3, 58.3 and 49 then.
-
-So the frame rate is much the same as with the game's own upscaler. The gain is the picture: compared with one at the full resolution, DLSS has cleaner edges, less grain in the haze, and keeps more detail while the camera turns. The signs of the motion and of the camera shift were tried in all combinations, and the ones used here come closest to the full picture.
+DLSS saves time: at 67 percent it is 3.5 frames per second faster than the game's own upscaler at the same resolution. And the picture is better: compared with one at the full resolution, DLSS has cleaner edges, less grain in the haze, and keeps more detail while the camera turns. The signs of the motion and of the camera shift were tried in all combinations, and the ones used here come closest to the full picture.
 
 ## Not done yet
 
