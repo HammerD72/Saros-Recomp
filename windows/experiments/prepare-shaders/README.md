@@ -70,7 +70,7 @@ Without the game, on a Core i7-12700K with an RTX 4070 SUPER (driver 621.47), ve
 - **Threads:** 18 instead of 10 threads needed 79 instead of 94 seconds, and 0.8 GB more memory.
 - **A new kit with the same shaders:** 3.3 seconds with today's list. The driver has them all by then.
 - **Space after 30 seconds:** the launcher could go on 0.2 seconds later. 1,548 shaders and 219 pipelines were kept, and the next start prepared the rest in 76 seconds.
-- **The list today:** 3,383 shaders and 1,150 graphics pipelines. 794 entries from the other port's list were in a form that this renderer never asks for, so they were removed. 158 that our own runs recorded were added. Preparing today's list with empty caches took 88 seconds and 2.9 GB of memory.
+- **The list today:** 3,646 shaders and 1,386 graphics pipelines. The last 263 and 236 came on December 31, from play in Shattered Rise and up to the first boss. Before that, one session of two minutes there waited 2.9 seconds in all for shaders, 0.34 seconds for the slowest. 794 entries from the other port's list were in a form that this renderer never asks for, so they were removed. 158 that our own runs recorded were added. Preparing the list of December 28 with empty caches took 88 seconds and 2.9 GB of memory.
 - **Left out:** 62 shaders of the longer list. Their code is not in the files of this version of the game.
 
 ## Build
