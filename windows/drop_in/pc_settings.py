@@ -4,6 +4,7 @@ import ctypes
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import tempfile
 
@@ -14,6 +15,7 @@ PAK = "pakchunk0-ps5_7_P.pak"
 ENTRY = "Guest/Config/PS5/PS5DeviceProfiles.ini"
 SECTION = "[SarosNativeFXAA DeviceProfile]"
 ON_OFF = {"default": "Game setting", "off": "Off"}
+CARDS = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"
 
 
 class Option:
@@ -24,6 +26,10 @@ class Option:
 def cvar(*lines):
     return {"cvar": list(lines)}
 
+
+# DLSS in place of the game's own upscaler: how much of the screen's width and height the game draws. It stays the same all the
+# time, so the picture never gets softer in a heavy scene. The names and sizes are NVIDIA's.
+DLSS = {"dlss-quality": 67, "dlss-balanced": 58, "dlss-performance": 50, "dlaa": 100}
 
 OPTIONS = [
     Option("display", "vsync", "Vertical sync", {"off": "Off", "on": "On"},
@@ -57,9 +63,25 @@ OPTIONS = [
     Option("graphics", "texture_filter", "Texture filtering",
            {"default": "Original", "nearest": "Nearest", "bilinear": "Bilinear", "trilinear": "Trilinear"},
            {n: {"filter": n} for n in ("nearest", "bilinear", "trilinear")}),
+    # The performance profiles start four of the game's quality groups at 0 and draw every pixel. The PS5 runs the groups at
+    # 3, draws fewer pixels and scales them up with the game's own smoothing (see resolution). The options below come later
+    # in this list, so a choice there wins.
+    Option("graphics", "detail", "Scene detail", {"ps5": "Like the PS5", "fast": "Fast (no fog or shadows)"},
+           {"ps5": {"env": {"KYTY_SMART_TARGET_REFRESH": "4"},  # without it a fifth of the frame rate goes into needless copies
+                    "group": {f"sg.{group}Quality": "3" for group in ("Shadow", "GlobalIllumination", "Reflection", "Effects")},
+                    # The engine keeps the shadows of a lamp that covers few pixels and leaves out what moves. With fewer lines than
+                    # on a PS5 that hits lamps close by: the character's head then casts no shadow, and the hair shines white.
+                    **cvar("r.VolumetricFog.GridPixelSize=10", "Hmq.VolFog.DownsampleShift=1", "r.Shadow.Virtual.DistantLightMode=0",
+                           "Hmq.Reflections.Trace.Ssr.SampleCount=16", "r.AntiAliasingMethod=4", "r.Nanite.MaxPixelsPerEdge=1")}}, default="ps5"),
     Option("graphics", "anti_aliasing", "Anti-aliasing",
-           {"default": "FXAA (profile default)", "taa": "Temporal (TAA)", "tsr": "Temporal super resolution (TSR)", "off": "Off"},
-           {"taa": cvar("r.AntiAliasingMethod=2"), "tsr": cvar("r.AntiAliasingMethod=4"), "off": cvar("r.AntiAliasingMethod=0")}),
+           {"default": "Automatic", "fxaa": "FXAA", "taa": "Temporal (TAA)", "tsr": "Temporal super resolution (TSR)", "off": "Off"},
+           {"fxaa": cvar("r.AntiAliasingMethod=1"), "taa": cvar("r.AntiAliasingMethod=2"), "tsr": cvar("r.AntiAliasingMethod=4"),
+            "off": cvar("r.AntiAliasingMethod=0")}),
+    # The game's upscaler plugin for the PS5 Pro only works together with its temporal smoothing, so this comes after that choice.
+    Option("graphics", "upscaling", "Upscaling",
+           {"default": "Game's own", "dlss-quality": "NVIDIA DLSS Quality", "dlss-balanced": "NVIDIA DLSS Balanced",
+            "dlss-performance": "NVIDIA DLSS Performance", "dlaa": "NVIDIA DLAA (every pixel)"},
+           {mode: {"env": {"KYTY_TRINITY": "1", "KYTY_PSSR_UPSCALER": "DLSS"}, **cvar("r.AntiAliasingMethod=4")} for mode in DLSS}),
     Option("graphics", "shadows", "Shadow quality",
            {"default": "Profile default", "0": "Low", "1": "Medium", "2": "High", "3": "Highest"},
            {level: {"group": {"sg.ShadowQuality": level}} for level in "0123"}),
@@ -239,7 +261,8 @@ def profile_with(data, lines, texture_groups):
     start = data.index(SECTION.encode())
     end = data.find(b"\n[", start)
     end = len(data) if end == -1 else end
-    additions = [b"+CVars=" + line.encode("ascii") for line in lines]
+    # "+" adds a line only if the same one is not there yet, so a choice that repeats an earlier line would be lost. "." always adds it.
+    additions = [b".CVars=" + line.encode("ascii") for line in lines]
     return data[:end].rstrip(b"\r\n") + newline + newline.join(additions + texture_groups) + newline + data[end:]
 
 
@@ -267,6 +290,119 @@ def high_vblank(limit, size):
     return limit if limit != "default" and int(limit) > preset_hz else None
 
 
+def draws_every_pixel(values):
+    if values["graphics", "upscaling"] in DLSS:
+        return False
+    return values["graphics", "detail"] != "ps5"
+
+
+def dlss_problem(kit):
+    """What keeps DLSS from running here, or None. The game's resolution is fixed with DLSS, so it should not be tried in vain."""
+    try:
+        library = (Path(kit) / "runtime/libs/libScePsml_debug.prx").read_bytes()
+    except OSError:
+        library = b""
+    if b"KytyUpscalerReady" not in library:
+        return "this kit does not have the library for it"
+    if not any("RTX" in name for name, _ in cards()):
+        return "it needs a GeForce RTX card"
+    return None
+
+
+def dlss_folder(kit, workspace):
+    """The folder with NVIDIA's nvngx_dlss.dll, or None. A file that the player has put into the kit's folder "dlss" comes first.
+    Otherwise the newest one that the graphics driver keeps for programs that bring none of their own; its name there is not
+    the one that programs ask for, so it is copied once. Nothing is downloaded."""
+    name = "nvngx_dlss.dll"
+    own = Path(kit) / "dlss"
+    if (own / name).is_file():
+        return own
+    target = Path(workspace) / "dlss" / name
+    root = Path(os.environ.get("ProgramData", r"C:\ProgramData")) / "NVIDIA/NGX/models/dlss/versions"
+    try:
+        kept = [(int(model.parent.parent.name), model) for model in root.glob("*/files/*_E658700.bin") if model.parent.parent.name.isdigit()]
+        if kept:
+            model = max(kept)[1]
+            new, old = model.stat(), target.stat() if target.is_file() else None
+            if old is None or old.st_size != new.st_size or abs(old.st_mtime - new.st_mtime) > 2:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as stream:
+                    temporary = Path(stream.name)
+                try:
+                    shutil.copy2(model, temporary)
+                    os.replace(temporary, target)
+                finally:
+                    temporary.unlink(missing_ok=True)
+    except OSError as error:  # a full disk, or the driver is just writing a newer one: the copy of the last time still does
+        print(f"NVIDIA's DLSS file could not be copied: {error}", flush=True)
+    return target.parent if target.is_file() else None
+
+
+def with_defaults(values):
+    """The preset runs at up to 120 FPS. The PS5 look costs more, so its preset is a steady 60."""
+    if values["graphics", "detail"] == "ps5" and values["display", "frame_limit"] == "default":
+        values["display", "frame_limit"] = "60"
+    return values
+
+
+def cards():
+    """The name of every graphics card that Windows lists, and its memory in bytes (0 where Windows does not tell)."""
+    found = []
+    try:
+        import winreg
+        root = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, CARDS)
+    except (ImportError, OSError):
+        return found
+    with root:
+        for index in range(winreg.QueryInfoKey(root)[0]):
+            try:
+                with winreg.OpenKey(root, winreg.EnumKey(root, index)) as card:
+                    name = str(winreg.QueryValueEx(card, "DriverDesc")[0])
+                    try:
+                        size = winreg.QueryValueEx(card, "HardwareInformation.qwMemorySize")[0]
+                    except OSError:
+                        size = 0
+            except OSError:
+                continue
+            found.append((name, size if isinstance(size, int) else int.from_bytes(size, "little")))
+    return found
+
+
+def card_memory():
+    """Bytes of memory on the largest graphics card, or 0 where Windows does not tell."""
+    return max((size for _, size in cards()), default=0)
+
+
+def most_percent(size, memory):
+    """The game makes all its pictures as large as the highest resolution it may choose, also when it draws less. When they do
+    not fit, the frame rate falls to a tenth and stays low for a while. Measured: with 12 GB there is room for 75 percent of
+    3440 x 1440. About 4 GB go to other things."""
+    if not memory:
+        return 100
+    room = 2.8e6 * max(memory / 2 ** 30 - 4, 1) / 8
+    return max(50, min(100, round(100 * (room / (size[0] * size[1])) ** 0.5)))
+
+
+def resolution(values, size=(1920, 1080), memory=0):
+    """How much of the screen's resolution the game draws. With the PS5 look the game decides that itself, between half (its own
+    lower limit) and what the card has memory for, to hold the chosen frame rate. It aims for a tenth less time than a frame may take, because
+    a cap and a target at the same rate leave nothing for the frames that take a little longer. Every change makes one frame
+    longer, so it may raise the resolution once a second at most, and only by 5 percent or more. It still goes down at once."""
+    fixed = DLSS.get(values["graphics", "upscaling"])
+    if fixed:
+        return ["r.DynamicRes.OperationMode=0", f"r.DynamicRes.MinScreenPercentage={fixed}",
+                f"r.DynamicRes.MaxScreenPercentage={fixed}", f"r.ScreenPercentage={fixed}"]
+    if draws_every_pixel(values):
+        return ["r.DynamicRes.MinScreenPercentage=100", "r.DynamicRes.MaxScreenPercentage=100", "r.ScreenPercentage=100"]
+    limit = values["display", "frame_limit"]
+    rate = int(limit) if limit.isdigit() and int(limit) else 60
+    most = most_percent(size, memory)
+    return ["r.DynamicRes.OperationMode=2", "r.DynamicRes.MinScreenPercentage=50",
+            f"r.DynamicRes.MaxScreenPercentage={most}",
+            f"r.ScreenPercentage={min(75, most)}", f"r.DynamicRes.FrameTimeBudget={900 / rate:.2f}",
+            "r.DynamicRes.MinResolutionChangePeriod=60", "r.DynamicRes.ChangePercentageThreshold=5"]
+
+
 def build_pak(repak, original, profile_pak, destination, values, controls, keyboard, size):
     """Pack only locally derived overrides; keep the original game archive read-only."""
     def get(pak, entry):
@@ -274,8 +410,7 @@ def build_pak(repak, original, profile_pak, destination, values, controls, keybo
     mode = values["graphics", "texture_filter"]
     groups = filter_groups(get(original, "Guest/Config/DefaultDeviceProfiles.ini"), mode) if mode != "default" else []
     lines = applied(values, "cvar")
-    lines += ["r.SetRes=%dx%df" % size, "r.DynamicRes.MinScreenPercentage=100",
-              "r.DynamicRes.MaxScreenPercentage=100", "r.ScreenPercentage=100", "r.FidelityFX.FI.Enabled=0"]
+    lines += ["r.SetRes=%dx%df" % size, *resolution(values, size, card_memory()), "r.FidelityFX.FI.Enabled=0"]
     if high_vblank(values["display", "frame_limit"], size):
         lines += ["rhi.EnableConsole120Fps=1", "rhi.SyncInterval=0"]
     entries = {ENTRY: profile_with(get(profile_pak, ENTRY), lines, groups)}
