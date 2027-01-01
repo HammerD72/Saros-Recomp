@@ -1,0 +1,907 @@
+diff --git a/source/core/kyty/CMakeLists.txt b/source/core/kyty/CMakeLists.txt
+index 61d33c655488315411fb587bb987818d608a40b4..6ca041fd671c6f8afb3f536b100d9e5e801ac0f5 100644
+--- a/source/core/kyty/CMakeLists.txt
++++ b/source/core/kyty/CMakeLists.txt
+@@ -218,7 +218,7 @@ kyty_embed_shader(gpu_tiler_shaders occlusion_counters occlusion_counters.comp)
+ kyty_embed_shader(gpu_tiler_shaders sort_chain sort_chain.comp)
+ kyty_embed_shader(gpu_tiler_shaders native_fluid_grid native_fluid_grid.comp)
+ kyty_embed_shader(gpu_tiler_shaders rt_check_compare rt_check_compare.comp)
+-foreach(name IN ITEMS rt_tlas_walk rt_blas_walk hle_tlas hle_blas_refit)
++foreach(name IN ITEMS rt_tlas_walk rt_blas_walk hle_tlas hle_tlas_large hle_blas_refit)
+     kyty_embed_shader(gpu_tiler_shaders ${name} ${name}.comp -DCACHING_PAGEBITS=14)
+ endforeach()
+ kyty_embed_shader(gpu_tiler_shaders rt_blas_verify rt_blas_walk.comp -DCACHING_PAGEBITS=14 -DRT_VERIFY_ONLY)
+diff --git a/source/core/kyty/graphics/guest_gpu/graphicsRun.cpp b/source/core/kyty/graphics/guest_gpu/graphicsRun.cpp
+index 7f451704429bf4c1aadabac1ebbfd07a7f908249..9854874e2ccd1ccb5dd22dd2c018464ac8624591 100644
+--- a/source/core/kyty/graphics/guest_gpu/graphicsRun.cpp
++++ b/source/core/kyty/graphics/guest_gpu/graphicsRun.cpp
+@@ -5146,7 +5146,7 @@ bool CommandProcessor::HleTlasBuild::Native() const {
+ 		return false;
+ 	}
+ 	return count == 0 || (input != 0 && stride >= 96 && stride % 16 == 0 &&
+-	                      count <= RayTracing::HleTlasMaxInstances);
++	                      count <= RayTracing::HleTlasLimit(format));
+ }
+ 
+ bool CommandProcessor::HleTlasDispatch(uint64_t data_addr) {
+@@ -5159,6 +5159,8 @@ bool CommandProcessor::HleTlasDispatch(uint64_t data_addr) {
+ 		if (m_hle_tlas_window && Psr::KnownByCode()) {
+ 			// No other pass has ever been seen within a build. This one may belong to it, so the game builds its trees itself
+ 			// from now on. The build that has begun is still finished natively.
++			std::fprintf(stderr, "[native-tree-build] the pass %016llx is not known\n",
++			             static_cast<unsigned long long>(ShaderHashAt(data_addr)));
+ 			Psr::StopReplacement("a pass that is not known runs within a top level build", nullptr);
+ 		}
+ 		return false;
+@@ -5201,10 +5203,22 @@ bool CommandProcessor::HleTlasDispatch(uint64_t data_addr) {
+ 		if (shader != Shader::MortonComputeBoundingBoxForInstances || !Psr::ReplacementEnabled()) {
+ 			return false;
+ 		}
+-		if (!list().Native()) {
++		if (const auto build = list(); !build.Native()) {
++			static uint32_t noted = 0;
++			if (build.count > noted) {
++				noted = build.count;
++				std::fprintf(stderr, "[native-tree-build] a top level of %u instances is left to the game's own passes\n", build.count);
++			}
+ 			m_guest_tlas_builds = 1;
+ 			return false;
+ 		}
++		if (const auto count = list().count; count > RayTracing::HleTlasMaxInstances) {
++			static uint32_t noted = 0;
++			if (count > noted) {
++				noted = count;
++				std::fprintf(stderr, "[native-tree-build] a top level of %u instances, built in several steps\n", count);
++			}
++		}
+ 		m_hle_tlas_window = true;
+ 		m_hle_tlas_builds.clear();
+ 		m_hle_tlas_finished = 0;
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/rayTracing.h b/source/core/kyty/graphics/host_gpu/renderer/rayTracing.h
+index e7f01436e2442a42d3b90d214e505f11f9f9dd10..d57977beb47836e3055d6b15f1f1f0e2648fa425 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/rayTracing.h
++++ b/source/core/kyty/graphics/host_gpu/renderer/rayTracing.h
+@@ -128,6 +128,12 @@ public:
+ 	[[nodiscard]] static uint32_t HleTlasGuestLayout(std::span<const uint32_t, 64> header, uint32_t count) noexcept;
+ 	[[nodiscard]] static uint32_t HleTlasNodes(uint32_t count) noexcept;
+ 	static constexpr uint32_t HleTlasMaxInstances = 4096;
++	// With the layout of Base515 larger trees are built as well, in several dispatches. Not without a limit: for the 20789
++	// instances of a light bake in Saros the library runs a pass that the native build does not know.
++	static constexpr uint32_t HleTlasMaxInstancesLarge = 16384;
++	[[nodiscard]] static constexpr uint32_t HleTlasLimit(HleTlasFormat format) noexcept {
++		return format == HleTlasFormat::Base515 ? HleTlasMaxInstancesLarge : HleTlasMaxInstances;
++	}
+ 	static uint32_t HleTlasHeader(uint32_t count, HleTlasFormat format,
+ 	                              std::array<uint32_t, 32>& header) noexcept;
+ 
+@@ -346,7 +352,11 @@ private:
+ 	bool                    m_announced_verify_pipeline = false;
+ 	vk::PipelineLayout      m_hle_tlas_layout   = nullptr;
+ 	vk::Pipeline            m_hle_tlas_pipeline = nullptr;
++	vk::PipelineLayout      m_hle_tlas_large_layout   = nullptr;
++	vk::Pipeline            m_hle_tlas_large_pipeline = nullptr;
+ 	std::unique_ptr<Buffer> m_hle_tlas_scratch;
++	void RecordHleTlasLarge(const CommandRecorder& command, uint64_t input_va, uint32_t count, uint32_t stride,
++	                        uint64_t header_va, HleTlasFormat format, uint32_t instance_offset);
+ 	vk::PipelineLayout      m_hle_refit_layout   = nullptr;
+ 	vk::Pipeline            m_hle_refit_pipeline = nullptr;
+ 	std::unique_ptr<Buffer> m_hle_jobs;
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/rayTracingSlots.cpp b/source/core/kyty/graphics/host_gpu/renderer/rayTracingSlots.cpp
+index 119ac09d3b0eef96dcd44977cfda8b3d132d7e1a..e56c86228b54f05fa9703a7ff90589d617b538f9 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/rayTracingSlots.cpp
++++ b/source/core/kyty/graphics/host_gpu/renderer/rayTracingSlots.cpp
+@@ -3,6 +3,7 @@
+ #include "common/assert.h"
+ #include "common/logging/log.h"
+ #include "gpu_tiler_shaders/hle_blas_refit_spv.h"
++#include "gpu_tiler_shaders/hle_tlas_large_spv.h"
+ #include "gpu_tiler_shaders/hle_tlas_spv.h"
+ #include "gpu_tiler_shaders/rt_blas_walk_spv.h"
+ #include "gpu_tiler_shaders/rt_blas_verify_spv.h"
+@@ -18,6 +19,7 @@
+ 
+ #include <algorithm>
+ #include <atomic>
++#include <bit>
+ #include <charconv>
+ #include <chrono>
+ #include <cinttypes>
+@@ -151,7 +153,22 @@ struct HleTlasPush {
+ };
+ static_assert(sizeof(HleTlasPush) == 40);
+ 
+-constexpr uint64_t HleTlasScratchSize = uint64_t {4096 + 1365} * 32;
++struct HleTlasLargePush {
++	HleTlasPush build;
++	uint32_t    mode;
++	uint32_t    first;
++	uint32_t    step;
++	uint32_t    level_nodes;
++	uint32_t    child_nodes;
++	uint32_t    child_first;
++};
++static_assert(sizeof(HleTlasLargePush) == 64);
++
++// The layout of hle_tlas_large.comp: the bounds of the instances and nodes, those of the scene, a key and a number for
++// each instance. hle_tlas.comp needs the beginning only.
++constexpr uint32_t HleTlasBlock       = 4096;
++constexpr uint64_t HleTlasSceneOffset = uint64_t {RayTracing::HleTlasMaxInstancesLarge + 5461} * 32;
++constexpr uint64_t HleTlasScratchSize = HleTlasSceneOffset + 32 + uint64_t {RayTracing::HleTlasMaxInstancesLarge} * 8;
+ 
+ struct HleRefitPush {
+ 	uint64_t jobs;
+@@ -840,6 +857,8 @@ void RayTracing::DestroySlots() {
+ 	device.destroyPipelineLayout(m_blas_layout);
+ 	device.destroyPipeline(m_hle_tlas_pipeline);
+ 	device.destroyPipelineLayout(m_hle_tlas_layout);
++	device.destroyPipeline(m_hle_tlas_large_pipeline);
++	device.destroyPipelineLayout(m_hle_tlas_large_layout);
+ 	device.destroyPipeline(m_hle_refit_pipeline);
+ 	device.destroyPipelineLayout(m_hle_refit_layout);
+ 	device.destroyDescriptorSetLayout(m_walk_descriptor_layout);
+@@ -894,6 +913,8 @@ void RayTracing::CreatePipelines() {
+ 		make(RT_BLAS_VERIFY_SPV, sizeof(BlasPush), m_blas_layout, m_blas_verify_pipeline, "RT BLAS verify", true);
+ 	}
+ 	make(HLE_TLAS_SPV, sizeof(HleTlasPush), m_hle_tlas_layout, m_hle_tlas_pipeline, "HLE TLAS build");
++	make(HLE_TLAS_LARGE_SPV, sizeof(HleTlasLargePush), m_hle_tlas_large_layout, m_hle_tlas_large_pipeline,
++	     "HLE TLAS build, large");
+ 	make(HLE_BLAS_REFIT_SPV, sizeof(HleRefitPush), m_hle_refit_layout, m_hle_refit_pipeline,
+ 	     "HLE BLAS refit");
+ }
+@@ -2139,6 +2160,11 @@ void RayTracing::RecordHleTlas(const CommandRecorder& command, uint64_t input_va
+ 	write.descriptorCount = 1;
+ 	write.descriptorType  = vk::DescriptorType::eStorageBuffer;
+ 	write.pBufferInfo     = &page_info;
++	if (count > HleTlasMaxInstances) {
++		command.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, m_hle_tlas_large_layout, 0, 1, &write);
++		RecordHleTlasLarge(command, input_va, count, stride, header_va, format, instance_offset);
++		return;
++	}
+ 	command.bindPipeline(vk::PipelineBindPoint::eCompute, m_hle_tlas_pipeline);
+ 	command.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, m_hle_tlas_layout, 0, 1, &write);
+ 	const HleTlasPush push {input_va,
+@@ -2155,6 +2181,59 @@ void RayTracing::RecordHleTlas(const CommandRecorder& command, uint64_t input_va
+ 	              vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite);
+ }
+ 
++void RayTracing::RecordHleTlasLarge(const CommandRecorder& command, uint64_t input_va, uint32_t count, uint32_t stride,
++                                    uint64_t header_va, HleTlasFormat format, uint32_t instance_offset) {
++	enum Mode : uint32_t { Instances, Sort, Step, Merge, Nodes };
++	constexpr uint32_t GroupSize = 512;
++	count                        = std::min(count, HleTlasMaxInstancesLarge);
++	HleTlasLargePush push {};
++	push.build = {input_va, header_va, m_hle_tlas_scratch->BufferDeviceAddress(), count, stride,
++	              static_cast<uint32_t>(format), instance_offset};
++	command.fillBuffer(m_hle_tlas_scratch->Handle(), HleTlasSceneOffset, 12, 0xffffffffu);
++	command.fillBuffer(m_hle_tlas_scratch->Handle(), HleTlasSceneOffset + 12, 12, 0u);
++	MemoryBarrier(command, vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferWrite,
++	              vk::PipelineStageFlagBits2::eComputeShader,
++	              vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite);
++	command.bindPipeline(vk::PipelineBindPoint::eCompute, m_hle_tlas_large_pipeline);
++	const auto pass = [&](Mode mode, uint32_t groups) {
++		push.mode = mode;
++		command.pushConstants(m_hle_tlas_large_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(push), &push);
++		command.dispatch(groups, 1, 1);
++		MemoryBarrier(command, vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderWrite,
++		              vk::PipelineStageFlagBits2::eComputeShader,
++		              vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite);
++	};
++	pass(Instances, (count + GroupSize - 1) / GroupSize);
++
++	const uint32_t padded = std::bit_ceil(count);
++	pass(Sort, padded / HleTlasBlock);
++	for (uint32_t size = HleTlasBlock * 2; size <= padded; size *= 2) {
++		push.first = size;
++		for (push.step = size / 2; push.step >= HleTlasBlock; push.step /= 2) {
++			pass(Step, padded / 2 / GroupSize);
++		}
++		pass(Merge, padded / HleTlasBlock);
++	}
++
++	// The root is node 0, and each level lies behind the one above it.
++	uint32_t first = HleTlasNodes(count);
++	for (uint32_t nodes = (count + 3) / 4, below = 0;; nodes = (nodes + 3) / 4) {
++		push.child_first = first;
++		push.child_nodes = below;
++		push.level_nodes = nodes;
++		push.first       = first - nodes;
++		pass(Nodes, (nodes + GroupSize - 1) / GroupSize);
++		first -= nodes;
++		below = nodes;
++		if (nodes == 1) {
++			break;
++		}
++	}
++	MemoryBarrier(command, vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderWrite,
++	              vk::PipelineStageFlagBits2::eAllCommands,
++	              vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite);
++}
++
+ void RayTracing::NoteGuestBlasBuilds(std::span<const GuestBlasBuild> builds) {
+ 	NoteGuestOperation();
+ 	if (!m_enabled) {
+diff --git a/source/core/kyty/graphics/host_gpu/shaders/hle_tlas.comp b/source/core/kyty/graphics/host_gpu/shaders/hle_tlas.comp
+index 71b0e9cd8b41182fc8c51af32895f2edadccc2be..4992c15acfe12030ea535858f46119654ed276b3 100644
+--- a/source/core/kyty/graphics/host_gpu/shaders/hle_tlas.comp
++++ b/source/core/kyty/graphics/host_gpu/shaders/hle_tlas.comp
+@@ -15,15 +15,8 @@ layout(push_constant, std430) uniform Push {
+ 	uint     instance_offset;
+ } pc;
+ 
+-const uint FORMAT_BASE460 = 0u;
+-const uint FORMAT_BASE252 = 1u;
+-const uint FORMAT_BASE515 = 2u; // the header is the library's own, and stays as it is
+-
+ const uint kMaxInstances = 4096u;
+ const uint kMaxNodes     = 1365u;
+-const uint kHeaderSize   = 256u;
+-const uint kNodeSize     = 128u;
+-const uint kBlasRoot     = 0x25u;
+ const uint kMaxLevels    = 8u;
+ const uint kLevelFirst   = kMaxLevels;
+ const uint kLevelTotal   = 2u * kMaxLevels;
+@@ -31,91 +24,10 @@ const uint kLevelTotal   = 2u * kMaxLevels;
+ shared uint s_keys_or_metadata[kMaxInstances];
+ shared uint s_order[kMaxInstances];
+ 
+-layout(buffer_reference, std430, buffer_reference_align = 16) coherent buffer Bounds {
+-	vec4 lo;
+-	vec4 hi;
+-};
+-
+-Bounds InstanceBounds(uint i) {
+-	return Bounds(pc.scratch + uint64_t(i) * 32);
+-}
+-
+-Bounds NodeBounds(uint slot) {
+-	return Bounds(pc.scratch + uint64_t(kMaxInstances + slot) * 32);
+-}
+-
+-void StoreGuestU32x4(uint64_t va, uvec4 value) {
+-	const uint64_t host = HostAddress(va);
+-	if (host != 0) {
+-		U32x4Ref(host).v = value;
+-	}
+-}
+-
+-void StoreGuestU32(uint64_t va, uint value) {
+-	const uint64_t host = HostAddress(va);
+-	if (host != 0) {
+-		U32Ref(host).v = value;
+-	}
+-}
++#include "hle_tlas.inc"
+ 
+-uint FloatKey(float f) {
+-	const uint u = floatBitsToUint(f);
+-	return (u & 0x80000000u) != 0 ? ~u : (u | 0x80000000u);
+-}
+-
+-float KeyFloat(uint k) {
+-	return uintBitsToFloat((k & 0x80000000u) != 0 ? (k & 0x7fffffffu) : ~k);
+-}
+-
+-uint Spread(uint v) {
+-	v = (v | (v << 16)) & 0x030000ffu;
+-	v = (v | (v << 8)) & 0x0300f00fu;
+-	v = (v | (v << 4)) & 0x030c30c3u;
+-	v = (v | (v << 2)) & 0x09249249u;
+-	return v;
+-}
+-
+-uint NodePointer(uint slot) {
+-	return ((4u + 2u * slot) << 3) | 5u;
+-}
+-
+-uint64_t NodeVa(uint slot) {
+-	return pc.header_va + kHeaderSize + uint64_t(slot) * kNodeSize;
+-}
+-
+-struct InputRecord {
+-	uint64_t blas;
+-	uint     flags_mask;
+-	uint     user0;
+-	uint     user1;
+-	mat3     o2w;
+-	vec3     o2w_t;
+-};
+-
+-InputRecord LoadInput(uint i) {
+-	const uint64_t record = pc.input_va + uint64_t(i) * pc.stride;
+-	uint           words[24];
+-	for (uint q = 0; q < 6; q++) {
+-		const uvec4 v    = LoadGuestU32x4(record + q * 16);
+-		words[q * 4]     = v.x;
+-		words[q * 4 + 1] = v.y;
+-		words[q * 4 + 2] = v.z;
+-		words[q * 4 + 3] = v.w;
+-	}
+-	InputRecord r;
+-	r.blas       = uint64_t(words[0]) | (uint64_t(words[1]) << 32);
+-	r.flags_mask = words[2];
+-	if (pc.format == FORMAT_BASE515 && words[22] != 0u) {
+-		// An instance that is a box or another tree. No game is known to build one, and there is no shape to trace.
+-		r.blas = 0;
+-	}
+-	r.user0      = words[3];
+-	r.user1      = words[4];
+-	for (uint c = 0; c < 3; c++) {
+-		r.o2w[c] = uintBitsToFloat(uvec3(words[5 + 4 * c], words[6 + 4 * c], words[7 + 4 * c]));
+-	}
+-	r.o2w_t = uintBitsToFloat(uvec3(words[17], words[18], words[19]));
+-	return r;
++uint OrderedInstance(uint k) {
++	return s_order[k];
+ }
+ 
+ void main() {
+@@ -141,44 +53,8 @@ void main() {
+ 	const uint     instance_offset = pc.format == FORMAT_BASE515 ? pc.instance_offset : kHeaderSize + nodes_total * kNodeSize;
+ 	const uint64_t instances       = pc.header_va + instance_offset;
+ 	for (uint i = lid; i < count; i += gl_WorkGroupSize.x) {
+-		const InputRecord r = LoadInput(i);
+-		vec3              lo = vec3(1e30), hi = vec3(-1e30);
+-		uint              blas_flags = 0u;
+-		if (r.blas != 0 && pc.format == FORMAT_BASE515) {
+-			const uvec2 xy = LoadGuestU32x2(r.blas + 152), zx = LoadGuestU32x2(r.blas + 160), yz = LoadGuestU32x2(r.blas + 168);
+-			lo         = uintBitsToFloat(uvec3(xy, zx.x));
+-			hi         = uintBitsToFloat(uvec3(zx.y, yz));
+-			blas_flags = LoadGuestU32(r.blas + 24);
+-		} else if (r.blas != 0) {
+-			const BoxNode root = LoadBoxNode(r.blas, kBlasRoot);
+-			for (uint c = 0; c < 4; c++) {
+-				if (root.children[c] != kInvalidNode && all(lessThanEqual(root.lo[c], root.hi[c]))) {
+-					lo = min(lo, root.lo[c]);
+-					hi = max(hi, root.hi[c]);
+-				}
+-			}
+-			blas_flags = LoadGuestU32(r.blas + 24);
+-		}
+-		vec3 world_lo = vec3(1e30), world_hi = vec3(-1e30);
+-		if (all(lessThanEqual(lo, hi))) {
+-			for (uint corner = 0; corner < 8; corner++) {
+-				const vec3 p = vec3((corner & 1u) != 0 ? hi.x : lo.x, (corner & 2u) != 0 ? hi.y : lo.y,
+-				                    (corner & 4u) != 0 ? hi.z : lo.z);
+-				const vec3 q = r.o2w * p + r.o2w_t;
+-				world_lo     = min(world_lo, q);
+-				world_hi     = max(world_hi, q);
+-			}
+-		}
+-		if (!all(lessThanEqual(world_lo, world_hi))) {
+-			world_lo = vec3(1e30);
+-			world_hi = vec3(-1e30);
+-		} else {
+-			world_lo -= abs(world_lo) * (1.0 / 2097152.0) + vec3(1.0 / 1048576.0);
+-			world_hi += abs(world_hi) * (1.0 / 2097152.0) + vec3(1.0 / 1048576.0);
+-		}
+-		// w: whether there is a shape at all. One the host does not know yet has no bounds, but it has to be found.
+-		InstanceBounds(i).lo = vec4(world_lo, r.blas != 0 ? 1.0 : 0.0);
+-		InstanceBounds(i).hi = vec4(world_hi, 0.0);
++		vec3 world_lo, world_hi;
++		BuildInstance(i, instances, world_lo, world_hi);
+ 		if (all(lessThanEqual(world_lo, world_hi))) {
+ 			const vec3 centre = (world_lo + world_hi) * 0.5;
+ 			atomicMin(s_keys_or_metadata[0], FloatKey(centre.x));
+@@ -188,47 +64,6 @@ void main() {
+ 			atomicMax(s_keys_or_metadata[4], FloatKey(centre.y));
+ 			atomicMax(s_keys_or_metadata[5], FloatKey(centre.z));
+ 		}
+-
+-		const mat3     w2o    = inverse(r.o2w);
+-		const vec3     w2o_t  = -(w2o * r.o2w_t);
+-		const bool     opaque = (blas_flags & (1u << 13)) != 0;
+-		const bool     alpha  = (blas_flags & (1u << 14)) != 0;
+-		const uint64_t dst    = instances + uint64_t(i) * 128;
+-		if (pc.format == FORMAT_BASE252) {
+-			uint flags = r.flags_mask & 0xffu;
+-			if (r.blas != 0) {
+-				const bool forced = (r.flags_mask & 3u) != 0;
+-				flags |= (opaque ? 0x40u : 0u) | (alpha ? 0x80u : 0u) | (opaque && !forced ? 0x1u : 0u) |
+-				         (alpha && !forced ? 0x2u : 0u);
+-			}
+-			StoreGuestU32x4(dst, uvec4(uint(r.blas), uint(r.blas >> 32), floatBitsToUint(w2o[0].xy)));
+-			StoreGuestU32x4(dst + 16, floatBitsToUint(vec4(w2o[0].z, w2o[1])));
+-			StoreGuestU32x4(dst + 32, floatBitsToUint(vec4(w2o[2], w2o_t.x)));
+-			StoreGuestU32x4(dst + 48, uvec4(floatBitsToUint(w2o_t.yz), kBlasRoot, (r.flags_mask & 0xffffff00u) | flags));
+-			StoreGuestU32x4(dst + 64, floatBitsToUint(vec4(r.o2w[0], r.o2w[1].x)));
+-			StoreGuestU32x4(dst + 80, floatBitsToUint(vec4(r.o2w[1].yz, r.o2w[2].xy)));
+-			StoreGuestU32x4(dst + 96, floatBitsToUint(vec4(r.o2w[2].z, r.o2w_t)));
+-		} else {
+-			uint flags = (r.flags_mask & 0xdu) | (opaque ? 0x41u : 0u) | (alpha ? 0x80u : 0u);
+-			if (alpha && (r.flags_mask & 1u) == 0) {
+-				flags |= 0x2u;
+-			}
+-			if (pc.format == FORMAT_BASE515) {
+-				const bool forced = (r.flags_mask & 3u) != 0;
+-				flags = r.blas == 0 ? 0u
+-				                    : (r.flags_mask & 0x3cfu) | (opaque ? 0x40u : 0u) | (alpha ? 0x80u : 0u) |
+-				                          (opaque && !forced ? 0x1u : 0u) | (alpha && !forced ? 0x2u : 0u);
+-			}
+-			const uint64_t shifted = r.blas >> 3;
+-			for (uint j = 0; j < 3; j++) {
+-				StoreGuestU32x4(dst + j * 16, floatBitsToUint(vec4(w2o[0][j], w2o[1][j], w2o[2][j], w2o_t[j])));
+-				StoreGuestU32x4(dst + 64 + j * 16,
+-				                floatBitsToUint(vec4(r.o2w[0][j], r.o2w[1][j], r.o2w[2][j], r.o2w_t[j])));
+-			}
+-			StoreGuestU32x4(dst + 48, uvec4(uint(shifted), (uint(shifted >> 32) & 0x3fffffu) | (flags << 22),
+-			                                kBlasRoot, r.flags_mask & 0xff000000u));
+-		}
+-		StoreGuestU32x4(dst + 112, uvec4(i, r.user0, r.user1, 0u));
+ 	}
+ 	memoryBarrierBuffer();
+ 	barrier();
+@@ -301,46 +136,8 @@ void main() {
+ 		const uint level_nodes = s_keys_or_metadata[l];
+ 		const uint first       = s_keys_or_metadata[kLevelFirst + l];
+ 		for (uint j = lid; j < level_nodes; j += gl_WorkGroupSize.x) {
+-			uint children[4];
+-			vec3 lo[4], hi[4];
+-			vec3 node_lo = vec3(1e30), node_hi = vec3(-1e30);
+-			for (uint c = 0; c < 4; c++) {
+-				const uint k = j * 4 + c;
+-				children[c]  = kInvalidNode;
+-				lo[c]        = vec3(uintBitsToFloat(0x7f800000u));
+-				hi[c]        = vec3(uintBitsToFloat(0xff800000u));
+-				if (l == 0) {
+-					if (k < count) {
+-						const uint instance = s_order[k];
+-						if (pc.format != FORMAT_BASE515 || InstanceBounds(instance).lo.w != 0.0) {
+-							children[c] = instance << 3;
+-							lo[c]       = InstanceBounds(instance).lo.xyz;
+-							hi[c]       = InstanceBounds(instance).hi.xyz;
+-						}
+-					}
+-				} else if (k < s_keys_or_metadata[l - 1u]) {
+-					const uint child_slot = s_keys_or_metadata[kLevelFirst + (l - 1u)] + k;
+-					children[c]           = NodePointer(child_slot);
+-					lo[c]                 = NodeBounds(child_slot).lo.xyz;
+-					hi[c]                 = NodeBounds(child_slot).hi.xyz;
+-				}
+-				if (children[c] != kInvalidNode && all(lessThanEqual(lo[c], hi[c]))) {
+-					node_lo = min(node_lo, lo[c]);
+-					node_hi = max(node_hi, hi[c]);
+-				}
+-			}
+-			const uint     slot = first + j;
+-			const uint64_t va   = NodeVa(slot);
+-			StoreGuestU32x4(va, uvec4(children[0], children[1], children[2], children[3]));
+-			for (uint c = 0; c < 4; c += 2) {
+-				const uint64_t at = va + 16 + c * 24;
+-				StoreGuestU32x4(at, floatBitsToUint(vec4(lo[c], hi[c].x)));
+-				StoreGuestU32x4(at + 16, floatBitsToUint(vec4(hi[c].yz, lo[c + 1].xy)));
+-				StoreGuestU32x4(at + 32, floatBitsToUint(vec4(lo[c + 1].z, hi[c + 1])));
+-			}
+-			StoreGuestU32x4(va + 112, uvec4(0xffffffffu));
+-			NodeBounds(slot).lo = vec4(node_lo, 0.0);
+-			NodeBounds(slot).hi = vec4(node_hi, 0.0);
++			BuildNode(l, j, first + j, count, l == 0 ? 0u : s_keys_or_metadata[l - 1u],
++			          l == 0 ? 0u : s_keys_or_metadata[kLevelFirst + (l - 1u)]);
+ 		}
+ 		memoryBarrierBuffer();
+ 		barrier();
+diff --git a/source/core/kyty/graphics/host_gpu/shaders/hle_tlas.inc b/source/core/kyty/graphics/host_gpu/shaders/hle_tlas.inc
+new file mode 100644
+index 0000000000000000000000000000000000000000..9d0faea39d4b4cd961e9eacd37d19f9ea3f8ac9c
+--- /dev/null
++++ b/source/core/kyty/graphics/host_gpu/shaders/hle_tlas.inc
+@@ -0,0 +1,227 @@
++// Shared by the two native builds of a top level: hle_tlas.comp for up to 4096 instances in a single dispatch, and
++// hle_tlas_large.comp. Needs the push constants pc and kMaxInstances.
++
++const uint FORMAT_BASE460 = 0u;
++const uint FORMAT_BASE252 = 1u;
++const uint FORMAT_BASE515 = 2u; // the header is the library's own, and stays as it is
++
++const uint kHeaderSize   = 256u;
++const uint kNodeSize     = 128u;
++const uint kBlasRoot     = 0x25u;
++
++layout(buffer_reference, std430, buffer_reference_align = 16) coherent buffer Bounds {
++	vec4 lo;
++	vec4 hi;
++};
++
++Bounds InstanceBounds(uint i) {
++	return Bounds(pc.scratch + uint64_t(i) * 32);
++}
++
++Bounds NodeBounds(uint slot) {
++	return Bounds(pc.scratch + uint64_t(kMaxInstances + slot) * 32);
++}
++
++void StoreGuestU32x4(uint64_t va, uvec4 value) {
++	const uint64_t host = HostAddress(va);
++	if (host != 0) {
++		U32x4Ref(host).v = value;
++	}
++}
++
++void StoreGuestU32(uint64_t va, uint value) {
++	const uint64_t host = HostAddress(va);
++	if (host != 0) {
++		U32Ref(host).v = value;
++	}
++}
++
++uint FloatKey(float f) {
++	const uint u = floatBitsToUint(f);
++	return (u & 0x80000000u) != 0 ? ~u : (u | 0x80000000u);
++}
++
++float KeyFloat(uint k) {
++	return uintBitsToFloat((k & 0x80000000u) != 0 ? (k & 0x7fffffffu) : ~k);
++}
++
++uint Spread(uint v) {
++	v = (v | (v << 16)) & 0x030000ffu;
++	v = (v | (v << 8)) & 0x0300f00fu;
++	v = (v | (v << 4)) & 0x030c30c3u;
++	v = (v | (v << 2)) & 0x09249249u;
++	return v;
++}
++
++uint NodePointer(uint slot) {
++	return ((4u + 2u * slot) << 3) | 5u;
++}
++
++uint64_t NodeVa(uint slot) {
++	return pc.header_va + kHeaderSize + uint64_t(slot) * kNodeSize;
++}
++
++struct InputRecord {
++	uint64_t blas;
++	uint     flags_mask;
++	uint     user0;
++	uint     user1;
++	mat3     o2w;
++	vec3     o2w_t;
++};
++
++InputRecord LoadInput(uint i) {
++	const uint64_t record = pc.input_va + uint64_t(i) * pc.stride;
++	uint           words[24];
++	for (uint q = 0; q < 6; q++) {
++		const uvec4 v    = LoadGuestU32x4(record + q * 16);
++		words[q * 4]     = v.x;
++		words[q * 4 + 1] = v.y;
++		words[q * 4 + 2] = v.z;
++		words[q * 4 + 3] = v.w;
++	}
++	InputRecord r;
++	r.blas       = uint64_t(words[0]) | (uint64_t(words[1]) << 32);
++	r.flags_mask = words[2];
++	if (pc.format == FORMAT_BASE515 && words[22] != 0u) {
++		// An instance that is a box or another tree. No game is known to build one, and there is no shape to trace.
++		r.blas = 0;
++	}
++	r.user0      = words[3];
++	r.user1      = words[4];
++	for (uint c = 0; c < 3; c++) {
++		r.o2w[c] = uintBitsToFloat(uvec3(words[5 + 4 * c], words[6 + 4 * c], words[7 + 4 * c]));
++	}
++	r.o2w_t = uintBitsToFloat(uvec3(words[17], words[18], words[19]));
++	return r;
++}
++
++// The bounds of an instance in the world, and its record behind the nodes.
++void BuildInstance(uint i, uint64_t instances, out vec3 world_lo, out vec3 world_hi) {
++	const InputRecord r = LoadInput(i);
++	vec3              lo = vec3(1e30), hi = vec3(-1e30);
++	uint              blas_flags = 0u;
++	if (r.blas != 0 && pc.format == FORMAT_BASE515) {
++		const uvec2 xy = LoadGuestU32x2(r.blas + 152), zx = LoadGuestU32x2(r.blas + 160), yz = LoadGuestU32x2(r.blas + 168);
++		lo         = uintBitsToFloat(uvec3(xy, zx.x));
++		hi         = uintBitsToFloat(uvec3(zx.y, yz));
++		blas_flags = LoadGuestU32(r.blas + 24);
++	} else if (r.blas != 0) {
++		const BoxNode root = LoadBoxNode(r.blas, kBlasRoot);
++		for (uint c = 0; c < 4; c++) {
++			if (root.children[c] != kInvalidNode && all(lessThanEqual(root.lo[c], root.hi[c]))) {
++				lo = min(lo, root.lo[c]);
++				hi = max(hi, root.hi[c]);
++			}
++		}
++		blas_flags = LoadGuestU32(r.blas + 24);
++	}
++	world_lo = vec3(1e30);
++	world_hi = vec3(-1e30);
++	if (all(lessThanEqual(lo, hi))) {
++		for (uint corner = 0; corner < 8; corner++) {
++			const vec3 p = vec3((corner & 1u) != 0 ? hi.x : lo.x, (corner & 2u) != 0 ? hi.y : lo.y,
++			                    (corner & 4u) != 0 ? hi.z : lo.z);
++			const vec3 q = r.o2w * p + r.o2w_t;
++			world_lo     = min(world_lo, q);
++			world_hi     = max(world_hi, q);
++		}
++	}
++	if (!all(lessThanEqual(world_lo, world_hi))) {
++		world_lo = vec3(1e30);
++		world_hi = vec3(-1e30);
++	} else {
++		world_lo -= abs(world_lo) * (1.0 / 2097152.0) + vec3(1.0 / 1048576.0);
++		world_hi += abs(world_hi) * (1.0 / 2097152.0) + vec3(1.0 / 1048576.0);
++	}
++	// w: whether there is a shape at all. One the host does not know yet has no bounds, but it has to be found.
++	InstanceBounds(i).lo = vec4(world_lo, r.blas != 0 ? 1.0 : 0.0);
++	InstanceBounds(i).hi = vec4(world_hi, 0.0);
++
++	const mat3     w2o    = inverse(r.o2w);
++	const vec3     w2o_t  = -(w2o * r.o2w_t);
++	const bool     opaque = (blas_flags & (1u << 13)) != 0;
++	const bool     alpha  = (blas_flags & (1u << 14)) != 0;
++	const uint64_t dst    = instances + uint64_t(i) * 128;
++	if (pc.format == FORMAT_BASE252) {
++		uint flags = r.flags_mask & 0xffu;
++		if (r.blas != 0) {
++			const bool forced = (r.flags_mask & 3u) != 0;
++			flags |= (opaque ? 0x40u : 0u) | (alpha ? 0x80u : 0u) | (opaque && !forced ? 0x1u : 0u) |
++			         (alpha && !forced ? 0x2u : 0u);
++		}
++		StoreGuestU32x4(dst, uvec4(uint(r.blas), uint(r.blas >> 32), floatBitsToUint(w2o[0].xy)));
++		StoreGuestU32x4(dst + 16, floatBitsToUint(vec4(w2o[0].z, w2o[1])));
++		StoreGuestU32x4(dst + 32, floatBitsToUint(vec4(w2o[2], w2o_t.x)));
++		StoreGuestU32x4(dst + 48, uvec4(floatBitsToUint(w2o_t.yz), kBlasRoot, (r.flags_mask & 0xffffff00u) | flags));
++		StoreGuestU32x4(dst + 64, floatBitsToUint(vec4(r.o2w[0], r.o2w[1].x)));
++		StoreGuestU32x4(dst + 80, floatBitsToUint(vec4(r.o2w[1].yz, r.o2w[2].xy)));
++		StoreGuestU32x4(dst + 96, floatBitsToUint(vec4(r.o2w[2].z, r.o2w_t)));
++	} else {
++		uint flags = (r.flags_mask & 0xdu) | (opaque ? 0x41u : 0u) | (alpha ? 0x80u : 0u);
++		if (alpha && (r.flags_mask & 1u) == 0) {
++			flags |= 0x2u;
++		}
++		if (pc.format == FORMAT_BASE515) {
++			const bool forced = (r.flags_mask & 3u) != 0;
++			flags = r.blas == 0 ? 0u
++			                    : (r.flags_mask & 0x3cfu) | (opaque ? 0x40u : 0u) | (alpha ? 0x80u : 0u) |
++			                          (opaque && !forced ? 0x1u : 0u) | (alpha && !forced ? 0x2u : 0u);
++		}
++		const uint64_t shifted = r.blas >> 3;
++		for (uint j = 0; j < 3; j++) {
++			StoreGuestU32x4(dst + j * 16, floatBitsToUint(vec4(w2o[0][j], w2o[1][j], w2o[2][j], w2o_t[j])));
++			StoreGuestU32x4(dst + 64 + j * 16,
++			                floatBitsToUint(vec4(r.o2w[0][j], r.o2w[1][j], r.o2w[2][j], r.o2w_t[j])));
++		}
++		StoreGuestU32x4(dst + 48, uvec4(uint(shifted), (uint(shifted >> 32) & 0x3fffffu) | (flags << 22),
++		                                kBlasRoot, r.flags_mask & 0xff000000u));
++	}
++	StoreGuestU32x4(dst + 112, uvec4(i, r.user0, r.user1, 0u));
++}
++
++// The instance at place k of the sorted order.
++uint OrderedInstance(uint k);
++
++// Node j of level l. The level below it has child_nodes nodes from child_first on.
++void BuildNode(uint l, uint j, uint slot, uint count, uint child_nodes, uint child_first) {
++	uint children[4];
++	vec3 lo[4], hi[4];
++	vec3 node_lo = vec3(1e30), node_hi = vec3(-1e30);
++	for (uint c = 0; c < 4; c++) {
++		const uint k = j * 4 + c;
++		children[c]  = kInvalidNode;
++		lo[c]        = vec3(uintBitsToFloat(0x7f800000u));
++		hi[c]        = vec3(uintBitsToFloat(0xff800000u));
++		if (l == 0) {
++			if (k < count) {
++				const uint instance = OrderedInstance(k);
++				if (pc.format != FORMAT_BASE515 || InstanceBounds(instance).lo.w != 0.0) {
++					children[c] = instance << 3;
++					lo[c]       = InstanceBounds(instance).lo.xyz;
++					hi[c]       = InstanceBounds(instance).hi.xyz;
++				}
++			}
++		} else if (k < child_nodes) {
++			const uint child_slot = child_first + k;
++			children[c]           = NodePointer(child_slot);
++			lo[c]                 = NodeBounds(child_slot).lo.xyz;
++			hi[c]                 = NodeBounds(child_slot).hi.xyz;
++		}
++		if (children[c] != kInvalidNode && all(lessThanEqual(lo[c], hi[c]))) {
++			node_lo = min(node_lo, lo[c]);
++			node_hi = max(node_hi, hi[c]);
++		}
++	}
++	const uint64_t va = NodeVa(slot);
++	StoreGuestU32x4(va, uvec4(children[0], children[1], children[2], children[3]));
++	for (uint c = 0; c < 4; c += 2) {
++		const uint64_t at = va + 16 + c * 24;
++		StoreGuestU32x4(at, floatBitsToUint(vec4(lo[c], hi[c].x)));
++		StoreGuestU32x4(at + 16, floatBitsToUint(vec4(hi[c].yz, lo[c + 1].xy)));
++		StoreGuestU32x4(at + 32, floatBitsToUint(vec4(lo[c + 1].z, hi[c + 1])));
++	}
++	StoreGuestU32x4(va + 112, uvec4(0xffffffffu));
++	NodeBounds(slot).lo = vec4(node_lo, 0.0);
++	NodeBounds(slot).hi = vec4(node_hi, 0.0);
++}
+diff --git a/source/core/kyty/graphics/host_gpu/shaders/hle_tlas_large.comp b/source/core/kyty/graphics/host_gpu/shaders/hle_tlas_large.comp
+new file mode 100644
+index 0000000000000000000000000000000000000000..2b35a1bff88e4aac5f711cfbddff8c32d424ed76
+--- /dev/null
++++ b/source/core/kyty/graphics/host_gpu/shaders/hle_tlas_large.comp
+@@ -0,0 +1,187 @@
++#version 460
++#extension GL_GOOGLE_include_directive : require
++
++#include "rt_common.inc"
++
++// The native build of a top level with more instances than fit into the shared memory of one work group (hle_tlas.comp).
++// The same tree in several dispatches: the instances, their keys and a bitonic sort (blocks of 4096 in shared memory, the
++// wider steps in the buffer), then one dispatch for each level of nodes.
++
++layout(local_size_x = 512) in;
++
++layout(push_constant, std430) uniform Push {
++	uint64_t input_va;
++	uint64_t header_va;
++	uint64_t scratch;
++	uint     count;
++	uint     stride;
++	uint     format;
++	uint     instance_offset;
++	uint     mode;
++	uint     first;       // kModeStep and kModeMerge: the size of the sequences, kModeNodes: the first node of the level
++	uint     step;        // kModeStep: the distance of the two partners
++	uint     level_nodes; // kModeNodes
++	uint     child_nodes; // kModeNodes, 0 for the lowest level
++	uint     child_first; // kModeNodes
++} pc;
++
++const uint kModeInstances = 0u;
++const uint kModeSort      = 1u;
++const uint kModeStep      = 2u;
++const uint kModeMerge     = 3u;
++const uint kModeNodes     = 4u;
++
++const uint kMaxInstances = 16384u;
++const uint kMaxNodes     = 5461u;
++const uint kBlock        = 4096u;
++
++const uint64_t kSceneOffset = uint64_t(kMaxInstances + kMaxNodes) * 32;
++const uint64_t kPairsOffset = kSceneOffset + 32;
++
++shared uint s_keys[kBlock];
++shared uint s_order[kBlock];
++
++#include "hle_tlas.inc"
++
++layout(buffer_reference, std430, buffer_reference_align = 4) coherent buffer SceneWord {
++	uint v;
++};
++
++SceneWord Scene(uint i) {
++	return SceneWord(pc.scratch + kSceneOffset + uint64_t(i) * 4);
++}
++
++U32x2Ref Pair(uint k) {
++	return U32x2Ref(pc.scratch + kPairsOffset + uint64_t(k) * 8);
++}
++
++uint OrderedInstance(uint k) {
++	return Pair(k).v.y;
++}
++
++// Instances with the same key keep the order of the list, so that the same list always gives the same tree.
++bool After(uint key_a, uint order_a, uint key_b, uint order_b) {
++	return key_a > key_b || (key_a == key_b && order_a > order_b);
++}
++
++void SortBlock(uint base, uint size, uint first_stride) {
++	for (uint stride = first_stride; stride > 0; stride >>= 1) {
++		for (uint i = gl_LocalInvocationID.x; i < kBlock; i += gl_WorkGroupSize.x) {
++			const uint partner = i ^ stride;
++			if (partner > i) {
++				const bool ascending = ((base + i) & size) == 0;
++				const uint a = s_keys[i], b = s_keys[partner];
++				const uint p = s_order[i], q = s_order[partner];
++				if (After(a, p, b, q) == ascending) {
++					s_keys[i]        = b;
++					s_keys[partner]  = a;
++					s_order[i]       = q;
++					s_order[partner] = p;
++				}
++			}
++		}
++		barrier();
++	}
++}
++
++void StoreBlock(uint base) {
++	for (uint i = gl_LocalInvocationID.x; i < kBlock; i += gl_WorkGroupSize.x) {
++		Pair(base + i).v = uvec2(s_keys[i], s_order[i]);
++	}
++}
++
++void Instances(uint count) {
++	// Words 0 to 5 gather the bounds of this group before they go into the buffer.
++	if (gl_LocalInvocationID.x == 0) {
++		s_keys[0] = s_keys[1] = s_keys[2] = 0xffffffffu;
++		s_keys[3] = s_keys[4] = s_keys[5] = 0u;
++	}
++	barrier();
++	const uint i = gl_GlobalInvocationID.x;
++	if (i < count) {
++		vec3 world_lo, world_hi;
++		BuildInstance(i, pc.header_va + pc.instance_offset, world_lo, world_hi);
++		if (all(lessThanEqual(world_lo, world_hi))) {
++			const vec3 centre = (world_lo + world_hi) * 0.5;
++			for (uint c = 0; c < 3; c++) {
++				atomicMin(s_keys[c], FloatKey(centre[c]));
++				atomicMax(s_keys[3 + c], FloatKey(centre[c]));
++			}
++		}
++	}
++	barrier();
++	if (gl_LocalInvocationID.x == 0) {
++		for (uint c = 0; c < 3; c++) {
++			atomicMin(Scene(c).v, s_keys[c]);
++			atomicMax(Scene(3 + c).v, s_keys[3 + c]);
++		}
++	}
++}
++
++void KeysAndSort(uint count) {
++	const uint base     = gl_WorkGroupID.x * kBlock;
++	const vec3 scene_lo = vec3(KeyFloat(Scene(0).v), KeyFloat(Scene(1).v), KeyFloat(Scene(2).v));
++	const vec3 scene_hi = vec3(KeyFloat(Scene(3).v), KeyFloat(Scene(4).v), KeyFloat(Scene(5).v));
++	const vec3 extent   = max(scene_hi - scene_lo, vec3(1e-6));
++	for (uint i = gl_LocalInvocationID.x; i < kBlock; i += gl_WorkGroupSize.x) {
++		const uint instance = base + i;
++		uint       key      = 0xffffffffu;
++		if (instance < count) {
++			const vec3 lo = InstanceBounds(instance).lo.xyz;
++			const vec3 hi = InstanceBounds(instance).hi.xyz;
++			key           = 0xfffffffeu;
++			if (all(lessThanEqual(lo, hi))) {
++				const vec3  n = clamp(((lo + hi) * 0.5 - scene_lo) / extent, 0.0, 1.0);
++				const uvec3 q = uvec3(n * 1023.0);
++				key           = (Spread(q.x) << 2) | (Spread(q.y) << 1) | Spread(q.z);
++			}
++		}
++		s_keys[i]  = key;
++		s_order[i] = instance;
++	}
++	barrier();
++	for (uint size = 2; size <= kBlock; size <<= 1) {
++		SortBlock(base, size, size >> 1);
++	}
++	StoreBlock(base);
++}
++
++void Step() {
++	// Every invocation has one pair: its number with a zero put in at the place of the step.
++	const uint n       = gl_GlobalInvocationID.x;
++	const uint i       = ((n & ~(pc.step - 1u)) << 1) | (n & (pc.step - 1u));
++	const uint partner = i | pc.step;
++	const uvec2 a = Pair(i).v, b = Pair(partner).v;
++	if (After(a.x, a.y, b.x, b.y) == ((i & pc.first) == 0)) {
++		Pair(i).v       = b;
++		Pair(partner).v = a;
++	}
++}
++
++void Merge() {
++	const uint base = gl_WorkGroupID.x * kBlock;
++	for (uint i = gl_LocalInvocationID.x; i < kBlock; i += gl_WorkGroupSize.x) {
++		const uvec2 pair = Pair(base + i).v;
++		s_keys[i]        = pair.x;
++		s_order[i]       = pair.y;
++	}
++	barrier();
++	SortBlock(base, pc.first, kBlock >> 1);
++	StoreBlock(base);
++}
++
++void main() {
++	const uint count = min(pc.count, kMaxInstances);
++	if (pc.mode == kModeInstances) {
++		Instances(count);
++	} else if (pc.mode == kModeSort) {
++		KeysAndSort(count);
++	} else if (pc.mode == kModeStep) {
++		Step();
++	} else if (pc.mode == kModeMerge) {
++		Merge();
++	} else if (gl_GlobalInvocationID.x < pc.level_nodes) {
++		const uint j = gl_GlobalInvocationID.x;
++		BuildNode(pc.child_nodes == 0 ? 0u : 1u, j, pc.first + j, count, pc.child_nodes, pc.child_first);
++	}
++}

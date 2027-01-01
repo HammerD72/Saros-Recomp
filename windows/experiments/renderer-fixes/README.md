@@ -1,8 +1,8 @@
 # Renderer fixes after RC3
 
-Seventy-nine patches for the performance renderer of [PC Kit v0.4.0 RC3](../pc-kit-rc3/README.md). They go after six kinds of reports: walls, characters or other things are missing or flicker, a low or uneven frame rate, the picture stops while the process stays open, the graphics device is lost, textures are missing or wrong, and crashes, most of them while loading. Others take away places where the renderer itself ends the game.
+Eighty patches for the performance renderer of [PC Kit v0.4.0 RC3](../pc-kit-rc3/README.md). They go after six kinds of reports: walls, characters or other things are missing or flicker, a low or uneven frame rate, the picture stops while the process stays open, the graphics device is lost, textures are missing or wrong, and crashes, most of them while loading. Others take away places where the renderer itself ends the game.
 
-**Status: built, checked, and tried at the start of the prologue on one PC** (Windows 11, i7-12700K, RTX 4070 SUPER). **Patches 51 to 79 are new.** They passed the tests that are described below, but nobody has played with them for long yet. The series builds with the documented toolchain and passes the renderer's ABI, visibility shader and shader generation checks. On December 27 to 29 the first 50 or fewer of them ran the game about 190 times, up to 22 minutes long, most of the time with the PS5's quality levels. The first 71 together ran it 22 times. All 73 ran it seven times, once for 13 minutes, with one wrong rule in 73. The final form ran it eleven times on December 30, once for 17 minutes, some of them with debugging aids or one more patch in the build. With 74 in the build it ran eleven more times that morning. What came up is described under [First runs in the game](#first-runs-in-the-game). Later parts of the game and AMD cards have not been tried, and only one report is confirmed as gone by the player who made it: the character that vanished for a moment (40).
+**Status: built, checked, and tried at the start of the prologue on one PC** (Windows 11, i7-12700K, RTX 4070 SUPER). **Patches 51 to 80 are new.** They passed the tests that are described below, but nobody has played with them for long yet. The series builds with the documented toolchain and passes the renderer's ABI, visibility shader and shader generation checks. On December 27 to 29 the first 50 or fewer of them ran the game about 190 times, up to 22 minutes long, most of the time with the PS5's quality levels. The first 71 together ran it 22 times. All 73 ran it seven times, once for 13 minutes, with one wrong rule in 73. The final form ran it eleven times on December 30, once for 17 minutes, some of them with debugging aids or one more patch in the build. With 74 in the build it ran eleven more times that morning. What came up is described under [First runs in the game](#first-runs-in-the-game). Later parts of the game and AMD cards have not been tried, and only one report is confirmed as gone by the player who made it: the character that vanished for a moment (40).
 
 | Patch | What it changes | Report | Setting for the old way |
 | --- | --- | --- | --- |
@@ -59,7 +59,7 @@ Seventy-nine patches for the performance renderer of [PC Kit v0.4.0 RC3](../pc-k
 
 Each setting goes into the kit's `windows/drop_in/performance-environment.json`, next to the other `KYTY_` settings. With them one build can be compared with and without each change.
 
-## Patches 51 to 79: repairs
+## Patches 51 to 80: repairs
 
 On December 29 all fifty patches were reviewed from the beginning. Some had gaps, and a few could do more harm than RC3 does, all of it in rare orders of events. Patches 51 and 53 to 64 repair that, 67 to 71 what a review of these repairs found, and 73 what the last ones did. 52, 65, 66, 72 and 74 to 76 are faults of RC3 that turned up on the way. **Take them only all together, after 01 to 50.** Only 72 and 74 have been matched to something on the screen: bodies and other things that were dark and speckled from a few steps away ([#16](https://github.com/HammerD72/Saros-Recomp/issues/16)), and large pieces of the scenery in the wrong place ([#17](https://github.com/HammerD72/Saros-Recomp/issues/17)).
 
@@ -94,6 +94,7 @@ On December 29 all fifty patches were reviewed from the beginning. Some had gaps
 | [77](77-native-tree-build.patch) | The tree for ray tracing, which the game builds twice in every frame, is built in one pass of the renderer's own. Before, preparing the game's passes meant waiting for the graphics card five times a frame ([#2](https://github.com/HammerD72/Saros-Recomp/issues/2)). `KYTY_NATIVE_TREE_BUILD=0` switches it off | RC3 | |
 | [78](78-exact-positions.patch) | Plants that move in the wind no longer turn black. Vertex shaders round every step as the console does, so that a thing gets the same depth when it is drawn a second time for its colour. The stored shaders are built anew once | Black, flickering plants | `KYTY_EXACT_POSITIONS=0` |
 | [79](79-fluid-grid.patch) | The fluid in Shattered Rise takes about 1 ms of the graphics card a frame instead of 3.5. A shader of our own does the same work with far fewer reads | A low frame rate ([#2](https://github.com/HammerD72/Saros-Recomp/issues/2)) | `KYTY_NATIVE_COMPUTE_E02B=0` |
+| [80](80-large-tree-build.patch) | The replacement of 77 also works in large areas. It took lists of 4,096 objects at most, and Shattered Rise has more, so the game's own passes ran there all the time. Now the limit is 16,384. `KYTY_NATIVE_TREE_BUILD=0` switches it off together with 77 | A low frame rate ([#2](https://github.com/HammerD72/Saros-Recomp/issues/2)) | |
 
 Two gaps stay. Neither was seen in the game:
 
@@ -191,6 +192,15 @@ A first version also made these shaders compute minimums, maximums and tiny numb
 
 RC3 has a check that runs both shaders in the same frame and compares what they write. In three frames with 7,500 to 7,900 blocks no point was missing. Normals, density and colour differ in less than 0.05 percent of the values, by a last bit, because the sums run in another order. The velocity differs where there is almost no fluid: the game rounds half of its sum to 16 bits, the new shader does not. An earlier form took the block positions for unsigned numbers and left most of the fluid out. The picture did not show it at that place, only the comparison did.
 
+**Patch 80, the ray tracing tree in large areas.** In Shattered Rise the list of objects for ray tracing has about 5,600 to 5,900 places, and 77 gave up above 4,096. The new build sorts larger lists in blocks and does the work in several steps. Switching between the game's passes and the new build in the running game, without a limit and at a fixed 58 percent, four times each:
+
+| Place in Shattered Rise | The game's passes | Patch 80 |
+| --- | --- | --- |
+| A view over the valley | 54.4 to 54.7 frames per second | 57.8 to 58.3 |
+| Between dark rocks, further on | 50.8 to 51.4 | 54.5 to 56.3 |
+
+Most of it is time that the graphics card spent waiting. In the trees that were saved from both places, every object with a shape hangs in the tree exactly once, with the right shape and place, and the pictures look the same. A light bake has about 20,800 objects, and there the game's ray tracing library runs a pass that the replacement does not know. So bakes of that size stay with the game's own passes. A first version without that limit switched itself off for that reason and gained nothing. Fights and the slowest place that is known there (31 frames per second) have not been measured with it yet.
+
 **A correction to the walks in this text.** The fixed walk "through the first hall" leads into a pit after about nine seconds, and for the rest of it the character stands in front of a wall. So its numbers compare versions with each other in that place, but they say little about play. Since the evening of December 30 the route starts with a new game instead, with 48 seconds of running and full turns through burning rubble. There, with ray tracing on and a limit of 60, the game holds 59.9 frames per second when it may choose 50 to 75 percent of the width and height, and 60.0 with [DLSS](../dlss/README.md) at a fixed 58 percent. No second was below 59. Fights are not in it.
 
 Frame rates below 60 are the price of ray tracing, which the game needs to get past the prologue ([#13](https://github.com/HammerD72/Saros-Recomp/pull/13)). Without it the same walk holds 60.
@@ -208,7 +218,7 @@ Frame rates below 60 are the price of ray tracing, which the game needs to get p
 
 3. Run `build.py`, `check.py` and `check_shader.py` as described there, and use the resulting `build/kyty_gpu.prx` as the performance renderer.
 
-If you apply all of them in order, you need not care. For single ones: 01 before 07; 02 and 09 before 13; 03 and 04 before 06; 01, 07 and 08 before 16; 13 before 23; 16 before 17; 04 and 25 before 26; 06 before 28; 19 before 34; 34 before 36; 01, 07, 08 and 16 before 38; 26 before 39; 21 before 40; 05 and 29 before 45; 21 before 46; 04 and 17 before 47; 26 and 42 before 49. Do not use 09 without 45. 51 to 79 go on top of all of these, and only all together. The others do not depend on each other. 07 needs 01 because it waits for the thread that 01 keeps from getting stuck.
+If you apply all of them in order, you need not care. For single ones: 01 before 07; 02 and 09 before 13; 03 and 04 before 06; 01, 07 and 08 before 16; 13 before 23; 16 before 17; 04 and 25 before 26; 06 before 28; 19 before 34; 34 before 36; 01, 07, 08 and 16 before 38; 26 before 39; 21 before 40; 05 and 29 before 45; 21 before 46; 04 and 17 before 47; 26 and 42 before 49. Do not use 09 without 45. 51 to 80 go on top of all of these, and only all together. The others do not depend on each other. 07 needs 01 because it waits for the thread that 01 keeps from getting stuck.
 
 ## What to send with a report
 
