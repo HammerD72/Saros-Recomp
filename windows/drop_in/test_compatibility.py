@@ -4,16 +4,18 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shutil
 import stat
 import struct
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from drop_in import ingame_menu, controls_dialog, pc_display, pc_settings, play, prompt_icons
+from drop_in import ingame_menu, controls_dialog, pc_display, pc_settings, play, prepare_shaders, prompt_icons
 import recompile_guest as guest
 
 
@@ -618,6 +620,151 @@ with mounted_archive(*map(Path, sys.argv[2:])):
         kit = merge_lists.read(play.HERE / "pipelines" / "PPSA07631_01.000.000.kpm")
         self.assertEqual(merge_lists.merge(kit, [kit]), kit)
 
+    def test_shaders_are_prepared_once_and_a_failure_never_stops_the_launch(self):
+        renderer = r"""
+import json, os, sys, threading, time
+play = sys.argv[1]
+mode = open(play + "/mode").read()
+with open(play + "/starts", "a") as starts:
+    starts.write("x")
+with open(play + "/environment.json", "w") as environment:
+    json.dump(dict(os.environ), environment)
+
+def stop():
+    while os.read(0, 1):
+        pass
+    if mode != "stuck":
+        os.write(1, b"saved the rest\n")
+        os._exit(1)
+
+threading.Thread(target=stop, daemon=True).start()
+while mode in ("silent", "stuck"):
+    time.sleep(0.1)
+folder = os.environ["__GL_SHADER_DISK_CACHE_PATH"] + "/GLCache/version 1/a"  # as the driver does it
+os.makedirs(folder, exist_ok=True)
+with open(folder + "/0123456789abcdef.toc", "a") as contents:
+    contents.write("some shaders")
+for done in range(0, 41, 10):
+    progress = dict(shaders=30, shaders_done=min(done, 30), shaders_without_code=30 if mode == "no code" else 0, pipelines=10,
+                    pipelines_done=max(done - 30, 0), failed=0, video_memory_mib=1, seconds=1.0)
+    os.write(1, b"half a line of the renderer @@prepare " + json.dumps(progress).encode() + b"\n")
+    if mode == "crash" and done == 20:
+        os._exit(3)
+open(play + "/_PipelineCache/PPSA07631.bin", "w").close()
+"""
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "assets/pipelines").mkdir(parents=True)
+            (root / "libs").mkdir()
+            (root / "libs/kyty_gpu.prx").write_bytes(b"an older renderer")
+            shaders = root / "assets/pipelines/PPSA07631_01.000.000.kpm"
+            shaders.write_bytes(b"list 1")
+            (root / "renderer.py").write_text(renderer, encoding="utf-8")
+            said = []
+
+            store = root / "driver"
+            cache = root / "_PipelineCache"
+
+            def prepare(mode, skip=None, setting="1", again=False, **others):
+                (root / "mode").write_text(mode)
+                (root / "starts").write_text("")
+                said.clear()
+                environment = dict(os.environ, KYTY_PIPELINE_MANIFEST=setting, KYTY_SHADER_CACHE_THREADS="1",
+                                   __GL_SHADER_DISK_CACHE_PATH=str(store))
+                environment.update(others)
+                ready = prepare_shaders.prepare(root, environment, "PPSA07631_01.000.000", root / "log.txt",
+                                                lambda text, share: said.append((share, text)), skip, store, again)
+                return ready, len((root / "starts").read_text())
+
+            def threads():
+                return json.loads((root / "environment.json").read_text()).get("KYTY_SHADER_CACHE_THREADS")
+
+            def soon():
+                end = time.monotonic() + 0.5
+                return lambda: time.monotonic() > end
+
+            with patch.object(prepare_shaders, "__file__", str(root / "renderer.py")), patch("builtins.print"):
+                self.assertEqual(prepare("good"), (None, 0))
+                self.assertEqual(said, [])
+                (root / "libs/kyty_gpu.prx").write_bytes(b"renderer 1 with KytyPrepareShaders")
+                self.assertEqual(prepare("good", setting="0"), (None, 0))  # the lists are switched off
+                self.assertEqual([prepare("crash") for _ in range(3)], [(False, 1), (False, 1), (False, 0)])
+                self.assertEqual([prepare("crash", again=True), prepare("crash", again=True)], [(False, 1), (False, 1)])
+                (root / "libs/kyty_gpu.prx").write_bytes(b"renderer 2 with KytyPrepareShaders")
+                self.assertEqual([prepare("good"), said[-1][0]], [(True, 1), 1.0])
+                self.assertNotIn("@@prepare", (root / "log.txt").read_text())
+                self.assertEqual(prepare("good"), (True, 0))  # nothing is left to do
+                self.assertIsNone(threads())  # the game loads with one thread, but no game runs beside a preparation
+                self.assertEqual(prepare("good", KYTY_PRESENT_MODE="fifo", KYTY_PREPARE_THREADS="3"), (True, 0))  # no shader depends on these
+                self.assertEqual(prepare("good", KYTY_WAVE_SPLIT="0", KYTY_PREPARE_THREADS="3"), (True, 1))
+                self.assertEqual(threads(), "3")
+                self.assertEqual(prepare("good"), (True, 1))
+                with patch.object(prepare_shaders, "program", return_value=str(root / "Saros.exe")):  # another name: the driver has nothing for it
+                    self.assertEqual(prepare("good"), (True, 1))  # it does not start, so python.exe does it
+                self.assertEqual(prepare("good"), (True, 1))
+                (cache / "PPSA07631.bin").rename(cache / "PPSA07631.0123456789abcdef.bin")  # as the renderer calls it after a driver update
+                self.assertEqual(prepare("good"), (True, 0))
+                (cache / "PPSA07631.0123456789abcdef.bin").rename(cache / "PPSA07631.renderer.bin")  # that one holds something else
+                self.assertEqual(prepare("good"), (True, 1))
+                # When the launcher was closed in the middle, that is no failure of the driver. But it does not go on for ever.
+                state = cache / "PPSA07631_01.000.000.prepared"
+                for cut_off, result in ((4, (True, 1)), (5, (False, 0))):
+                    state.write_text(json.dumps(dict(json.loads(state.read_text()), done=False, cut_off=cut_off)))
+                    self.assertEqual(prepare("good"), result)
+                self.assertEqual(prepare("good", again=True), (True, 1))
+                # The driver has files of its own. When they are gone or for another version, everything is made anew.
+                for change in ("emptied", "another driver"):
+                    (cache / "PPSA07631.0123.bin").touch()
+                    if change == "emptied":
+                        shutil.rmtree(store)
+                        self.assertEqual(prepare("good"), (True, 1))
+                    else:
+                        with patch.object(prepare_shaders, "drivers", lambda: [["a card", "version 2"]]):
+                            (store / "GLCache/version 0").mkdir()
+                            self.assertEqual([prepare("good"), prepare("good")], [(True, 1), (True, 0)])
+                    self.assertEqual([path.name for path in cache.glob("*.bin")], ["PPSA07631.bin"])
+                    self.assertEqual([path.name for path in (store / "GLCache").iterdir()], ["version 1"])
+                self.assertEqual(prepare("good"), (True, 1))
+                shaders.write_bytes(b"list 2")
+                self.assertEqual(prepare("good"), (True, 1))
+                (root / "_PipelineCache/PPSA07631.bin").unlink()
+                self.assertEqual(prepare("good"), (True, 1))
+                shaders.write_bytes(b"list 3")
+                for _ in range(3):  # without their code there is nothing to prepare, and the game must not count on it
+                    self.assertEqual(prepare("no code"), (False, 1))
+                for _ in range(3):  # to skip it is no failure: the next start goes on
+                    self.assertEqual(prepare("silent", soon()), (False, 1))
+                    self.assertIn("saved the rest", (root / "log.txt").read_text())
+                with patch.object(prepare_shaders, "SAVE_LIMIT", 1):
+                    self.assertEqual(prepare("stuck", soon()), (False, 1))
+                    with patch.object(prepare_shaders, "QUIET_LIMIT", 0.5):
+                        self.assertEqual(prepare("stuck"), (False, 1))
+
+    def test_shaders_are_prepared_under_the_file_name_of_the_game(self):
+        with tempfile.TemporaryDirectory() as folder:
+            kit = Path(folder).resolve()
+            python = kit / "tools/python/python.exe"
+            python.parent.mkdir(parents=True)
+            python.write_bytes(b"python 1")
+            with patch.object(sys, "executable", str(python)):
+                for version in (b"python 1", b"python 2"):
+                    python.write_bytes(version)
+                    named = Path(prepare_shaders.program(kit))
+                    self.assertEqual([named.name, named.parent, named.read_bytes()], ["Saros.exe", python.parent, version])
+                named.unlink()
+                with patch.object(prepare_shaders.shutil, "copyfile", side_effect=OSError):
+                    self.assertEqual(prepare_shaders.program(kit), str(python))
+                self.assertEqual(prepare_shaders.program(kit / "another kit"), str(python))  # nothing is copied into an installed Python
+                self.assertFalse(named.exists())
+
+    def test_steam_does_not_move_the_shaders_of_the_driver(self):
+        steams = {"__GL_SHADER_DISK_CACHE_APP_NAME": "steamapp_shader_cache", "__GL_SHADER_DISK_CACHE_PATH": "S",
+                  "__GL_SHADER_DISK_CACHE_READ_ONLY_APP_NAME": "steam_shader_cache", "__GL_SHADER_DISK_CACHE_SKIP_CLEANUP": "1"}
+        for name, left in (("steamapp_shader_cache", 0), ("my own", 4)):  # what the player has set stays
+            with patch.dict(os.environ, dict(steams, __GL_SHADER_DISK_CACHE_APP_NAME=name)):
+                play.leave_steams_driver_cache()
+                self.assertEqual(sum(name in os.environ for name in steams), left)
+
     def test_supported_versions_and_recomplauncher_manifest_consistency(self):
         self.assertIn("01.000.000", play.SUPPORTED_VERSIONS)
         self.assertIn("01.005.002", play.SUPPORTED_VERSIONS)
@@ -783,6 +930,9 @@ with mounted_archive(*map(Path, sys.argv[2:])):
                 self.assertEqual(play.run(args), 0)
                 self.assertEqual(captured_launch["display_mode"], "borderless")
                 self.assertTrue(captured_launch["disable_native_1440p"])
+                with patch.object(play.prepare_shaders, "prepare") as prepare:
+                    self.assertTrue(captured_launch["before_start"]({}))  # there is no list for this version
+                    prepare.assert_not_called()
                 env_out = captured_launch["env_overrides"]
                 self.assertEqual(env_out["ANYPS5_LANGUAGE"], "2")
                 self.assertEqual(env_out["ANYPS5_MOUSE_PAD"], "0")  # RECOMPLAUNCHER_PAD=playstation default
@@ -792,6 +942,30 @@ with mounted_archive(*map(Path, sys.argv[2:])):
                 self.assertIn(str(workspace / "cache"), env_out["ANYPS5_SHADER_CACHE_DIR"])
                 self.assertIn(str(workspace / "cache"), env_out["__GL_SHADER_DISK_CACHE_PATH"])
                 self.assertEqual(env_out["__GL_SHADER_DISK_CACHE_SIZE"], "4294967296")
+
+                # 01.000 has a list. Once its shaders are prepared, and only then, the game takes them when it needs them.
+                (game / "sce_sys" / "param.json").write_text(
+                    json.dumps({"titleId": "PPSA07631", "contentVersion": "01.000.000"}), encoding="utf-8")
+                args.workspace = root / "recompdata-01000"
+                self.assertEqual(play.run(args), 0)
+                for ready, value in ((None, None), (False, "partly"), (True, "1")):
+                    environment = {}
+                    with patch.object(play.prepare_shaders, "prepare", return_value=ready) as prepare:
+                        self.assertTrue(captured_launch["before_start"](environment))
+                    self.assertEqual(environment, {"KYTY_LIST_PREPARED": value, "KYTY_ASYNC_COMPUTE": "0"} if value else {})
+                    # the driver's folder that the game gets
+                    self.assertEqual(str(prepare.call_args.args[-2]), captured_launch["env_overrides"]["__GL_SHADER_DISK_CACHE_PATH"])
+
+                # The longer list is only for a renderer that can prepare it, and not when the player leaves that step out.
+                lists = {name: (play.HERE / "pipelines" / name / "PPSA07631_01.000.000.kpm").read_bytes() for name in ("", "long")}
+                staged = args.workspace / "play" / "assets" / "pipelines" / "PPSA07631_01.000.000.kpm"
+                self.assertEqual(staged.read_bytes(), lists[""])
+                (args.workspace / "play" / "libs" / "kyty_gpu.prx").write_bytes(b"renderer with KytyPrepareShaders")
+                for args.no_shader_preparation, name in ((False, "long"), (True, ""), (False, "long")):
+                    self.assertEqual(play.run(args), 0)
+                    self.assertEqual(staged.read_bytes(), lists[name])
+                order = (args.workspace / "play" / "_PipelineCache" / "PPSA07631_01.000.000.use").read_bytes()
+                self.assertTrue(order.startswith(b"# kyty shader use order v1\nS\n"))  # the renderer knows only this line ending
 
             # Verify run_milestone preserves user-provided ANYPS5_LANGUAGE from os.environ when not overridden.
             seen_env = {}

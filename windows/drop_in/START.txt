@@ -6,8 +6,9 @@ launcher preselects it. Use Prepare files or Verify / repair for setup.
 
 Use your extracted, decrypted PPSA07631 version 01.000.000 or 01.005.002 game files.
 Choose the folder containing eboot.bin and sce_sys. Keep it in place.
-The launcher prepares the game inside this kit, in Saros Windows. The first start
-can take several minutes while shaders compile. For best disk use, extract the kit on
+The launcher prepares the game inside this kit, in Saros Windows. Before the first
+start it also prepares the game's shaders, which can take several minutes. Press
+Space in the launcher's window to skip that and play at once. For best disk use, extract the kit on
 the same local NTFS drive as your game files. To keep an extracted dump in place
 across drives, run Play Saros.exe --game "D:\Games\Saros" --in-place.
 

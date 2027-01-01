@@ -86,7 +86,7 @@ def main():
 
 
 def launch(play, profile, *, env_overrides=None, display_mode="windowed", low=False, output=None,
-           disable_native_1440p=False, group_overrides=None, video_overrides=None, size=None):
+           disable_native_1440p=False, group_overrides=None, video_overrides=None, size=None, before_start=None):
     directory = play / GUEST_CONFIG.lstrip("/")
     original = directory / "gameusersettings.ini"
     groups = GROUPS.copy()
@@ -128,6 +128,8 @@ def launch(play, profile, *, env_overrides=None, display_mode="windowed", low=Fa
                    ANYPS5_FULLSCREEN="borderless" if display_mode == "exclusive" else display_mode)
     if (low and not size) or disable_native_1440p:
         env.pop("APS5_SAROS_NATIVE_1440P", None)
+    if before_start is not None and not before_start(env):  # it sees the environment that the game gets
+        return 0
     with tempfile.NamedTemporaryFile(dir=directory, prefix="saros-gameplay-", suffix=".ini", delete=False) as stream:
         config = Path(stream.name)
     try:
