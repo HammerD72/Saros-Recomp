@@ -1,0 +1,34 @@
+diff --git a/source/core/libs/prx/libSceAgcDriver/KytyShim/src/Faults.cpp b/source/core/libs/prx/libSceAgcDriver/KytyShim/src/Faults.cpp
+index 5e5691efd16ff6fc6f511484e037f23cb5354be8..9089625777c6ef050398441d6b8b896bf1bd8a2e 100644
+--- a/source/core/libs/prx/libSceAgcDriver/KytyShim/src/Faults.cpp
++++ b/source/core/libs/prx/libSceAgcDriver/KytyShim/src/Faults.cpp
+@@ -391,6 +391,21 @@ static void NoteRedZoneFault(const EXCEPTION_POINTERS* exception) {
+     }
+ }
+ 
++// The graphics library stops the game with a C++ exception when a command that the game wants to change is not what it
++// should be ("not a WRITE_DATA packet"). That is a write of the game that got lost, the same kind of damage as a wild
++// pointer. Nothing catches the exception, so the C library calls abort(). The journal and the memory that the stopped
++// thread was looking at are saved then as well, before the handler that was there prints its report.
++using AbortHandler = void(__cdecl*)(int);
++static AbortHandler g_previous_abort = nullptr;
++
++static void __cdecl JournalAbort(int signal) {
++    CONTEXT context {};
++    RtlCaptureContext(&context);
++    const auto index = Common::WriteJournal::Dump(context.Rip, 0);
++    if (index >= 0) SnapshotWildFault(context, index, context.Rsp + 8192);
++    if (g_previous_abort != nullptr && g_previous_abort != SIG_DFL && g_previous_abort != SIG_IGN) g_previous_abort(signal);
++}
++
+ static LONG CALLBACK JournalWildFault(EXCEPTION_POINTERS* exception) {
+     if (g_redzone_count != 0 && exception != nullptr && exception->ExceptionRecord != nullptr && exception->ContextRecord != nullptr) {
+         NoteRedZoneFault(exception);
+@@ -441,6 +456,7 @@ void InstallFaultChain() {
+     LoadRedZoneRanges();
+     if (g_journal_handler == nullptr && Common::WriteJournal::Enabled()) {
+         g_journal_handler = AddVectoredExceptionHandler(1, &JournalWildFault);
++        g_previous_abort  = ::signal(SIGABRT, &JournalAbort);
+     }
+     SarosWriteSiteCensus::Configure();
+     GuestArena::GuestArenaSetHostWritePreparer_nid_no_patch(&PrepareHostWrite);

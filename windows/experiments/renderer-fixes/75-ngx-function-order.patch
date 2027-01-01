@@ -1,0 +1,99 @@
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/upscaler/dlss.cpp b/source/core/kyty/graphics/host_gpu/renderer/upscaler/dlss.cpp
+index b8fd4ce21cecba064e45909385543c3e468e9769..b76c49c2931977578a17bb38b7f3876539b93bf1 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/upscaler/dlss.cpp
++++ b/source/core/kyty/graphics/host_gpu/renderer/upscaler/dlss.cpp
+@@ -9,6 +9,7 @@
+ #include <SDL3/SDL_loadso.h>
+ #include <algorithm>
+ #include <array>
++#include <atomic>
+ #include <span>
+ #include <string>
+ #include <string_view>
+@@ -73,6 +74,13 @@ void Warn(std::string_view text) {
+ 	Log::WriteToConsoleAndLog(fmt::format("WARNING: DLSS: {}; PSSR scales linearly.\n", text));
+ }
+ 
++void WarnOnce(std::string_view text) {
++	static std::atomic_flag said;
++	if (!said.test_and_set()) {
++		Warn(text);
++	}
++}
++
+ void OpenCore() {
+ #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+ 	wchar_t folder[MAX_PATH];
+@@ -121,6 +129,7 @@ std::optional<Creation> Choose(Parameter& capabilities, const Pssr::Request& req
+ 	void* callback = nullptr;
+ 	if (!Succeeded(capabilities.Get("DLSSOptimalSettingsCallback", &callback)) ||
+ 	    callback == nullptr) {
++		WarnOnce("NVIDIA's library does not say which sizes it takes");
+ 		return std::nullopt;
+ 	}
+ 	const auto settings = reinterpret_cast<Result (*)(Parameter*)>(callback);
+@@ -167,6 +176,10 @@ std::optional<Creation> Choose(Parameter& capabilities, const Pssr::Request& req
+ 			best_distance = distance;
+ 		}
+ 	}
++	if (!best) {
++		WarnOnce(fmt::format("no mode takes {}x{} to {}x{}", request.width, request.height,
++		                     inputs.output.width, inputs.output.height));
++	}
+ 	return best;
+ }
+ 
+@@ -336,6 +349,10 @@ Feature* CreateFeature(vk::CommandBuffer command, const Creation& creation) {
+ 		                 static_cast<uint32_t>(result)));
+ 		return nullptr;
+ 	}
++	Log::WriteToConsoleAndLog(fmt::format("DLSS: mode {}, {}x{} to {}x{} up to {}x{}\n", creation.mode,
++	                                      creation.min_width, creation.min_height, creation.max_width,
++	                                      creation.max_height, creation.output_width,
++	                                      creation.output_height));
+ 	return feature;
+ }
+ 
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/upscaler/dlss.h b/source/core/kyty/graphics/host_gpu/renderer/upscaler/dlss.h
+index 27405d2c378d1eb558d8fcb0c128fce883693428..51a2ee79d25f07fb6275ab0a326aec3f0823e349 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/upscaler/dlss.h
++++ b/source/core/kyty/graphics/host_gpu/renderer/upscaler/dlss.h
+@@ -18,8 +18,30 @@ struct D3D11Resource;
+ struct D3D12Resource;
+ struct Feature;
+ 
++// NVIDIA's library is built with Microsoft's compiler, which lays out a run of overloaded virtual
++// functions in reverse. MinGW keeps the order of the declaration, so for MinGW each run is declared
++// the other way round. In the wrong order a call still finds a function, but one for another type:
++// whole numbers happen to work, pointers do not, and DLSS was loaded but never used.
+ class Parameter {
+ public:
++#if defined(_WIN32) && !defined(_MSC_VER)
++	virtual void Set(const char* name, void* value)                     = 0;
++	virtual void Set(const char* name, D3D12Resource* value)            = 0;
++	virtual void Set(const char* name, D3D11Resource* value)            = 0;
++	virtual void Set(const char* name, int value)                       = 0;
++	virtual void Set(const char* name, unsigned int value)              = 0;
++	virtual void Set(const char* name, double value)                    = 0;
++	virtual void Set(const char* name, float value)                     = 0;
++	virtual void Set(const char* name, unsigned long long value)        = 0;
++	virtual int  Get(const char* name, void** value) const              = 0;
++	virtual int  Get(const char* name, D3D12Resource** value) const     = 0;
++	virtual int  Get(const char* name, D3D11Resource** value) const     = 0;
++	virtual int  Get(const char* name, int* value) const                = 0;
++	virtual int  Get(const char* name, unsigned int* value) const       = 0;
++	virtual int  Get(const char* name, double* value) const             = 0;
++	virtual int  Get(const char* name, float* value) const              = 0;
++	virtual int  Get(const char* name, unsigned long long* value) const = 0;
++#else
+ 	virtual void Set(const char* name, unsigned long long value)        = 0;
+ 	virtual void Set(const char* name, float value)                     = 0;
+ 	virtual void Set(const char* name, double value)                    = 0;
+@@ -36,6 +58,7 @@ public:
+ 	virtual int  Get(const char* name, D3D11Resource** value) const     = 0;
+ 	virtual int  Get(const char* name, D3D12Resource** value) const     = 0;
+ 	virtual int  Get(const char* name, void** value) const              = 0;
++#endif
+ 	virtual void Reset()                                                = 0;
+ 
+ protected:

@@ -1,0 +1,17 @@
+diff --git a/source/core/kyty/CMakeLists.txt b/source/core/kyty/CMakeLists.txt
+index 29ec6ef18045e21c1e7e7aa717c47f7a312653c4..310b2622a5de03c9a61110d3848399f56641c38b 100644
+--- a/source/core/kyty/CMakeLists.txt
++++ b/source/core/kyty/CMakeLists.txt
+@@ -245,7 +245,11 @@ if(WIN32)
+     list(APPEND KYTY_GPU_EXCEPTIONS graphics/host_gpu/renderer/pipeline/pipelineHelpers.cpp)
+ endif()
+ list(TRANSFORM KYTY_GPU_EXCEPTIONS PREPEND "${KYTY_DIR}/")
+-set_source_files_properties(${KYTY_COMMON_SOURCES} ${KYTY_GPU_EXCEPTIONS} PROPERTIES COMPILE_OPTIONS -fexceptions)
++# A stop that KYTY_FALLBACKS=1 skips is an exception. It passes through the shader translator and the pipeline cache, and
++# without this option they would leave their memory and their guards behind on the way.
++file(GLOB_RECURSE KYTY_GPU_SKIPPABLE CONFIGURE_DEPENDS
++    "${KYTY_DIR}/graphics/shader/*.cpp" "${KYTY_DIR}/graphics/host_gpu/renderer/pipeline/*.cpp")
++set_source_files_properties(${KYTY_COMMON_SOURCES} ${KYTY_GPU_EXCEPTIONS} ${KYTY_GPU_SKIPPABLE} PROPERTIES COMPILE_OPTIONS -fexceptions)
+ 
+ set(KYTY_STB_IMAGE_SOURCE "${KYTY_GENERATED_DIR}/stb_image.c")
+ file(CONFIGURE OUTPUT "${KYTY_STB_IMAGE_SOURCE}" CONTENT "#define STB_IMAGE_IMPLEMENTATION\n#include <stb_image.h>\n")

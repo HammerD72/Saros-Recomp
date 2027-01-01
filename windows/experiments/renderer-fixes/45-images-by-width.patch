@@ -1,0 +1,87 @@
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp b/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp
+index 90b7e46e33a3f31e1068ce287d3abc61883eab31..873133c8d7ffa154c7ee29ea1025eb38f421a4b2 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp
++++ b/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp
+@@ -1756,6 +1756,43 @@ void Resolve(TextureCache& cache, ImageId cached_id, ImageId merged_id) {
+ 
+ }
+ 
++// The rows of a tiled texture are as long as whole blocks are wide, so textures of different widths can have the same rows and the
++// same size. They are still different textures, and the image of one must not be taken for the other:
++//  - When it is too narrow, what is written beyond its edge is lost, and what is read there is zero.
++//  - When it is too wide, everything that is read with coordinates from 0 to 1 lands beside its place.
++// A table of textures can also name one that was there long ago. Such an entry must not take the memory away from a texture that
++// the GPU draws now: it stays empty until there is an image for it. It is tried again whenever an image is made, so each time it
++// took the memory it was made to do so again, once in every frame.
++// KYTY_IMAGES_BY_WIDTH=0 takes any image with the same rows, as before, to compare.
++static bool KnowsImagesByWidth() {
++	static const bool on = [] {
++		const char* value = std::getenv("KYTY_IMAGES_BY_WIDTH");
++		return value == nullptr || value[0] != '0';
++	}();
++	return on;
++}
++
++// Of two images whose rows are equally long and equally many.
++static bool SameExtent(const ImageInfo& image, const ImageInfo& wanted) {
++	const auto blocks = [](const ImageInfo& info) {
++		const auto shift = Prospero::BlockCompressedBytesPerBlock(info.guest_format) != 0 ? 2u : 0u;
++		return (info.extent.width + (1u << shift) - 1u) >> shift;
++	};
++	return blocks(image) == blocks(wanted) && image.extent.depth == wanted.extent.depth;
++}
++
++static void ReportOtherWidth(const ImageInfo& image, const ImageInfo& wanted) {
++	Common::HackNotice::Report(
++	    image.extent.width < wanted.extent.width ? "image too narrow for the texture at its address not taken for it"
++	                                             : "image too wide for the texture at its address not taken for it",
++	    "TextureCache::ResolveOverlap", 0, wanted.data.address,
++	    fmt::format("{}x{}x{} with {} level(s) and {} layer(s), the image {}x{}x{} with {} and {}, format {} and {}, size {:#x} and {:#x}",
++	                wanted.extent.width, wanted.extent.height, wanted.extent.depth, wanted.GuestLevels(), wanted.resources.layers,
++	                image.extent.width, image.extent.height, image.extent.depth, image.GuestLevels(), image.resources.layers,
++	                static_cast<uint32_t>(wanted.guest_format), static_cast<uint32_t>(image.guest_format), wanted.data.size,
++	                image.data.size));
++}
++
+ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& requested,
+                                                          BindingType binding, ImageId cached_id,
+                                                          ImageId merged_id, bool speculative,
+@@ -1815,6 +1852,30 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
+ 			}
+ 			return {merged_id};
+ 		}
++		if (!merged_id && binding != BindingType::VideoOut && !requested.IsDepth() && !cached.info.IsDepth() &&
++		    requested.type == cached.info.type && KnowsImagesByWidth() && !SameExtent(cached.info, requested)) {
++			if (speculative || candidate) {
++				if (safe_to_delete) {
++					FreeImage(cached_id);
++					return {};
++				}
++				const bool in_use = (cached.IsGpuModified() && !cached.IsCpuDirty()) || cached.binding.is_target ||
++				                    cached.binding.shader_write || cached.usage.render_target;
++				return {.rejected = in_use};
++			}
++			if (!requested.IsVolume() && !cached.info.IsVolume() &&
++			    ImageViewOps::FormatsCompatible(cached.info.pixel_format, requested.pixel_format)) {
++				ReportOtherWidth(cached.info, requested);
++				if (requested.SameGuestResources(cached.info)) {
++					return {ExpandImage(requested, cached_id)};
++				}
++				// Another number of levels or layers as well: both can stay, like textures with rows of different lengths.
++				if (safe_to_delete) {
++					FreeImage(cached_id);
++				}
++				return {};
++			}
++		}
+ 		if (requested.GetColorTransform() != cached.info.GetColorTransform()) {
+ 			return {ExpandImage(requested, cached_id)};
+ 		}
+@@ -3845,6 +3906,7 @@ ImageId TextureCache::FindImageImpl(ImageDesc& desc, bool exact_format, bool spe
+ 					return NullForBoundDepth(desc, resolved);
+ 				}
+ 				if (GrowsImages() && resolved.IsGpuModified() && RefreshesAsCopySource(resolved) &&
++				    resolved.info.extent == desc.info.extent &&
+ 				    resolved.info.resources.levels == desc.info.resources.levels) {
+ 					result = ExpandImage(desc.info, result);
+ 				} else {

@@ -1,0 +1,353 @@
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp b/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp
+index 6d0515344cf816e37cf2f530e725fbace35b52ef..4a31bae767f3b751ac7dbe4c7e243819c999bf24 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp
++++ b/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp
+@@ -664,11 +664,27 @@ void TextureCache::DeleteImage(ImageId id) {
+ 		}
+ 	}
+ 	UnregisterImage(id);
+-	if (m_scheduler.Active()) {
+-		m_scheduler.DeferHostOperation([this, id] { m_slot_images.erase(id); });
+-	} else {
++	EraseLater(id);
++}
++
++// Destroys an image that has left the cache as soon as no commands use it.
++//
++// A draw can record commands with an image that another of its bindings replaced while the draw was
++// being prepared (RenderExecutor::SettleImages). The deferral below belongs to the submission that is
++// open now, or to the one before it when nothing has been recorded since, and those commands can go
++// into a later one. kept_tick names it then, and the second deferral cannot belong to an earlier one.
++void TextureCache::EraseLater(ImageId id) {
++	if (!m_scheduler.Active()) {
+ 		m_slot_images.erase(id);
++		return;
+ 	}
++	m_scheduler.DeferHostOperation([this, id] {
++		if (m_scheduler.IsFree(m_slot_images[id].kept_tick)) {
++			m_slot_images.erase(id);
++		} else {
++			m_scheduler.DeferHostOperation([this, id] { m_slot_images.erase(id); });
++		}
++	});
+ }
+ 
+ void TextureCache::ReleaseDepthFeedbackCopy(ImageId depth_id) {
+@@ -678,11 +694,7 @@ void TextureCache::ReleaseDepthFeedbackCopy(ImageId depth_id) {
+ 	}
+ 	const auto copy_id = found->second;
+ 	m_depth_feedback_copies.erase(found);
+-	if (m_scheduler.Active()) {
+-		m_scheduler.DeferHostOperation([this, copy_id] { m_slot_images.erase(copy_id); });
+-	} else {
+-		m_slot_images.erase(copy_id);
+-	}
++	EraseLater(copy_id);
+ }
+ 
+ ImageId TextureCache::CopyDepthForFeedback(ImageId depth_id, const ImageSubresourceRange& range,
+@@ -3082,11 +3094,7 @@ void TextureCache::ReleaseDepthCopies(ImageId color_id) {
+ 		copy.depth_copy_source = {};
+ 		copy.binding.needs_rebind = true;
+ 		copy.StateChanged();
+-		if (m_scheduler.Active()) {
+-			m_scheduler.DeferHostOperation([this, copy_id] { m_slot_images.erase(copy_id); });
+-		} else {
+-			m_slot_images.erase(copy_id);
+-		}
++		EraseLater(copy_id);
+ 	}
+ 	m_depth_copies.erase(found);
+ }
+@@ -3166,11 +3174,7 @@ void TextureCache::DiscardParkedImage(ImageId id) {
+ 	for (const auto association: std::exchange(image.stencil_ids, {})) {
+ 		FreeImage(association);
+ 	}
+-	if (m_scheduler.Active()) {
+-		m_scheduler.DeferHostOperation([this, id] { m_slot_images.erase(id); });
+-	} else {
+-		m_slot_images.erase(id);
+-	}
++	EraseLater(id);
+ }
+ 
+ void TextureCache::DiscardParkedImages(uint64_t address, uint64_t size) {
+@@ -3387,11 +3391,7 @@ void TextureCache::ReleaseStencilCopies(ImageId association) {
+ 		copy.depth_copy_source    = {};
+ 		copy.binding.needs_rebind = true;
+ 		copy.StateChanged();
+-		if (m_scheduler.Active()) {
+-			m_scheduler.DeferHostOperation([this, copy_id] { m_slot_images.erase(copy_id); });
+-		} else {
+-			m_slot_images.erase(copy_id);
+-		}
++		EraseLater(copy_id);
+ 	}
+ 	m_stencil_copies.erase(found);
+ }
+@@ -3573,11 +3573,7 @@ void TextureCache::ReleaseBlockCopies(ImageId source_id) {
+ 		copy.block_copy_pending_writeback = false;
+ 		copy.binding.needs_rebind         = true;
+ 		copy.StateChanged();
+-		if (m_scheduler.Active()) {
+-			m_scheduler.DeferHostOperation([this, copy_id] { m_slot_images.erase(copy_id); });
+-		} else {
+-			m_slot_images.erase(copy_id);
+-		}
++		EraseLater(copy_id);
+ 	}
+ 	m_block_copies.erase(found);
+ }
+@@ -3603,11 +3599,7 @@ void TextureCache::CollectIdleBlockCopiesLocked() {
+ 			copy->block_copy_source    = {};
+ 			copy->binding.needs_rebind = true;
+ 			copy->StateChanged();
+-			if (m_scheduler.Active()) {
+-				m_scheduler.DeferHostOperation([this, copy_id] { m_slot_images.erase(copy_id); });
+-			} else {
+-				m_slot_images.erase(copy_id);
+-			}
++			EraseLater(copy_id);
+ 			return true;
+ 		});
+ 		if (copies.empty()) {
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.h b/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.h
+index 2900a8d73fc3fb1ad2eb7ed42853743dfb7755ed..0d2fff9f27bc7892994e2f89059009e23cd2da43 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.h
++++ b/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.h
+@@ -391,6 +391,7 @@ private:
+ 	void                      DeleteImage(ImageId id);
+ 	void                      ReleaseDepthFeedbackCopy(ImageId depth_id);
+ 	void                      FreeImage(ImageId id);
++	void                      EraseLater(ImageId id);
+ 	void                      TouchImage(Image& image);
+ 	void                      TrackImage(ImageId id);
+ 	void                      TrackImageHead(ImageId id);
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/image/image.h b/source/core/kyty/graphics/host_gpu/renderer/image/image.h
+index 962cb3201c75e269e170a7dc257a42b6d38e338f..3cd7c49330942ec5d219a2d15866312f69e9f34f 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/image/image.h
++++ b/source/core/kyty/graphics/host_gpu/renderer/image/image.h
+@@ -344,6 +344,9 @@ public:
+ 	std::atomic<uint32_t> heap_refs {0};
+ 	uint64_t         lru_tick           = 0;
+ 	uint32_t         table_pins         = 0;
++	// The last submission with commands that use the image although it has left the cache
++	// (TextureCache::EraseLater).
++	uint64_t         kept_tick          = 0;
+ 	uint64_t         readback_begin     = 0;
+ 	uint64_t         readback_end       = 0;
+ #if defined(ANYPS5_KYTY)
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/pipeline/descriptors.cpp b/source/core/kyty/graphics/host_gpu/renderer/pipeline/descriptors.cpp
+index 26ce5c76eefe729dff8a38ec1ce780921824a539..d6696316d4ff1b318bbc35d1a38067e9048bc1cc 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/pipeline/descriptors.cpp
++++ b/source/core/kyty/graphics/host_gpu/renderer/pipeline/descriptors.cpp
+@@ -2659,7 +2659,96 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared, bool defer_flatte
+ 	}
+ }
+ 
++// Whether the image that a binding resolved has left the cache since.
++bool RenderExecutor::ImageReplaced(const TextureBinding& binding) {
++	if (!binding.image_id) {
++		return false;
++	}
++	const auto& images   = m_context.GetTextureCache().m_slot_images;
++	const auto  replaced = [](const Image* image) {
++		// Copies that only the renderer knows about are never registered. They have no guest range.
++		return image == nullptr || (!image->registered && !image->info.data.Empty()) ||
++		       image->binding.needs_rebind;
++	};
++	const auto* image = binding.TableImage().Get(images);
++	return replaced(image) ||
++	       (image->is_block_copy && (!image->block_copy_source || replaced(images.try_get(image->block_copy_source))));
++}
++
++// Resolving a binding again can create an image that replaces the one of a binding whose turn is
++// over: a merged mip chain, a volume of equal address. That binding would keep an image that has left
++// the cache. So while images come and go, look again for bindings that lost theirs.
++//
++// Two bindings can want images that exclude each other. The earlier one then keeps an image that has
++// left the cache, as it always did, and CommitBindings has it kept until the draw is done with it.
++//
++// KYTY_SETTLE_IMAGES=0 looks at each binding once, to compare.
++void RenderExecutor::SettleImages(std::span<PreparedBindings* const> stages, std::span<RenderColorInfo> colors,
++                                  uint64_t image_set_epoch) {
++	static const bool enabled = [] {
++		const char* value = std::getenv("KYTY_SETTLE_IMAGES");
++		return value == nullptr || value[0] != '0';
++	}();
++	if (!enabled) {
++		return;
++	}
++	constexpr uint32_t MaxPasses = 2;
++	const auto&        cache     = m_context.GetTextureCache();
++	for (uint32_t pass = 0; cache.ImageSetEpoch() != image_set_epoch; pass++) {
++		image_set_epoch = cache.ImageSetEpoch();
++		bool rebound    = false;
++		for (auto* prepared: stages) {
++			bool replaced = false;
++			for (size_t i = 0; i < prepared->images.size(); i++) {
++				if (ImageReplaced(prepared->images[i])) {
++					replaced = true;
++					if (i < 64u) {
++						prepared->template_images &= ~(uint64_t {1} << i);
++					}
++				}
++			}
++			for (const auto* texture: prepared->table_images) {
++				replaced = replaced || ImageReplaced(*texture);
++			}
++			// Reused tables find their replaced images themselves, once the set of images has changed.
++			if (prepared->tables_reused) {
++				const auto& tables = *static_cast<const TableBindingState*>(prepared->table_state);
++				replaced = replaced || tables.set_epoch != cache.ImageSetEpoch();
++			}
++			if (!replaced) {
++				continue;
++			}
++			prepared->template_stage = nullptr;
++			if (pass == MaxPasses) {
++				static std::atomic_bool reported {false};
++				if (!reported.exchange(true, std::memory_order_relaxed)) {
++					LOGF("Two image bindings of one draw or dispatch keep replacing each other's image "
++					     "(shader 0x%016" PRIx64 ")\n",
++					     prepared->runtime->module->info.shader_hash);
++				}
++				continue;
++			}
++			RebindImagesOnce(*prepared);
++			rebound = true;
++		}
++		if (pass == MaxPasses) {
++			(void)RebindTargets(colors);
++			return;
++		}
++		if (!RebindTargets(colors) && !rebound) {
++			return;
++		}
++	}
++}
++
+ void RenderExecutor::RebindImages(PreparedBindings& prepared) {
++	auto* const stage = &prepared;
++	const auto  epoch = m_context.GetTextureCache().ImageSetEpoch();
++	RebindImagesOnce(prepared);
++	SettleImages(std::span {&stage, 1u}, {}, epoch);
++}
++
++void RenderExecutor::RebindImagesOnce(PreparedBindings& prepared) {
+ 	KYTY_PROFILER_FUNCTION();
+ 	const auto& program       = prepared.runtime->module->info;
+ 	const auto& snapshot      = *prepared.runtime->resources;
+@@ -2680,13 +2769,13 @@ void RenderExecutor::RebindImages(PreparedBindings& prepared) {
+ 	}
+ 	for (uint32_t i = 0; i < program.info.images.size(); i++) {
+ 		if (!images[i].image_id) continue;
+-		auto* old_image = images[i].TableImage().Get(texture_cache.m_slot_images);
+-		const bool block_copy_stale = old_image != nullptr && old_image->is_block_copy &&
+-		    (!old_image->block_copy_source ||
+-		     !texture_cache.m_slot_images[old_image->block_copy_source].registered ||
+-		     texture_cache.m_slot_images[old_image->block_copy_source].binding.needs_rebind);
+-		if (old_image == nullptr || (!old_image->registered && !old_image->is_block_copy) || block_copy_stale ||
+-		    old_image->binding.needs_rebind) {
++		// Resolving the others can have waited for the GPU, and then a replaced image is gone already.
++		auto* const       old_image = images[i].TableImage().Get(texture_cache.m_slot_images);
++		const bool        copy      = old_image != nullptr && old_image->is_block_copy;
++		const auto* const source =
++		    copy ? texture_cache.m_slot_images.try_get(old_image->block_copy_source) : nullptr;
++		if (old_image == nullptr || (!old_image->registered && !copy) || old_image->binding.needs_rebind ||
++		    (copy && (source == nullptr || !source->registered || source->binding.needs_rebind))) {
+ 			if (old_image != nullptr) {
+ 				old_image->binding = {};
+ 			}
+@@ -2769,6 +2858,28 @@ void RenderExecutor::RebindImages(PreparedBindings& prepared) {
+ 	}
+ }
+ 
++bool RenderExecutor::RebindTargets(std::span<RenderColorInfo> colors) {
++	auto& cache   = m_context.GetTextureCache();
++	bool  rebound = false;
++	for (auto& target: colors) {
++		EXIT_IF(!target.image_id);
++		const auto old_image = target.TableImage().Get(cache.m_slot_images);
++		if (old_image == nullptr || !old_image->registered ||
++		    old_image->binding.needs_rebind) {
++			if (old_image != nullptr) {
++				old_image->binding = {};
++			}
++			InvalidateRenderTargetMemo();
++			target.desc.view_info.base_level = target.guest_mip_level;
++			target.desc.view_info.base_layer = target.guest_array_layer;
++			target.image_id     = cache.FindImage(target.desc);
++			target.image_serial = BindRenderTarget(target.image_id).serial;
++			rebound = true;
++		}
++	}
++	return rebound;
++}
++
+ void RenderExecutor::PrepareGraphicsBindings(std::span<PreparedBindings* const> stages,
+                                              std::span<RenderColorInfo> colors) {
+ 	bool                                     dma_write = false;
+@@ -2795,6 +2906,7 @@ void RenderExecutor::PrepareGraphicsBindings(std::span<PreparedBindings* const>
+ 	if (uses_image_heap) {
+ 		m_context.GetImageHeap().Rebind(*this);
+ 	}
++	const auto image_set_epoch = m_context.GetTextureCache().ImageSetEpoch();
+ 	std::array<bool, 4> rebind {};
+ 	EXIT_IF(stages.size() > rebind.size());
+ 	for (bool settled = false; !settled;) {
+@@ -2809,25 +2921,11 @@ void RenderExecutor::PrepareGraphicsBindings(std::span<PreparedBindings* const>
+ 	for (size_t i = 0; i < stages.size(); i++) {
+ 		if (stages[i]->template_stage == nullptr || rebind[i]) {
+ 			stages[i]->template_stage = nullptr;
+-			RebindImages(*stages[i]);
+-		}
+-	}
+-	auto& cache = m_context.GetTextureCache();
+-	for (auto& target: colors) {
+-		EXIT_IF(!target.image_id);
+-		const auto old_image = target.TableImage().Get(cache.m_slot_images);
+-		if (old_image == nullptr || !old_image->registered ||
+-		    old_image->binding.needs_rebind) {
+-			if (old_image != nullptr) {
+-				old_image->binding = {};
+-			}
+-			InvalidateRenderTargetMemo();
+-			target.desc.view_info.base_level = target.guest_mip_level;
+-			target.desc.view_info.base_layer = target.guest_array_layer;
+-			target.image_id = cache.FindImage(target.desc);
+-			target.image_serial = BindRenderTarget(target.image_id).serial;
++			RebindImagesOnce(*stages[i]);
+ 		}
+ 	}
++	(void)RebindTargets(colors);
++	SettleImages(stages, colors, image_set_epoch);
+ 	if (DrawBuffersEnabled()) {
+ 		StreamDrawReads(stages);
+ 	}
+@@ -3019,6 +3117,9 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
+ 		const auto transit = [&](TextureBinding& binding, uint32_t index, bool table, bool lookup_root = false) {
+ 			if (!binding.image_id) return;
+ 			auto& image = m_context.GetTextureCache().GetImage(binding.image_id);
++			if (!image.registered) {
++				image.kept_tick = m_context.GetCommandScheduler().CurrentTick();
++			}
+ 			// If this VkImage already has a barrier queued in the current batch, flush first to preserve order.
+ 			const auto vk_img = image.backing.image;
+ 			for (const auto& existing: m_commit_image_barriers) {
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/render.h b/source/core/kyty/graphics/host_gpu/renderer/render.h
+index d819fb799b07d158d753d72327b81a471c5c6ea5..90f61d20d1d4f0a8588d015195648369ba93a26f 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/render.h
++++ b/source/core/kyty/graphics/host_gpu/renderer/render.h
+@@ -335,6 +335,11 @@ public:
+ 	void                           RebindBuffers(PreparedBindings& bindings, bool defer_flattened_srt = false);
+ 	void                           UploadFlattenedSrt(PreparedBindings& bindings);
+ 	void                           RebindImages(PreparedBindings& bindings);
++	void                           RebindImagesOnce(PreparedBindings& bindings);
++	bool                           RebindTargets(std::span<RenderColorInfo> colors);
++	void                           SettleImages(std::span<PreparedBindings* const> stages,
++	                                            std::span<RenderColorInfo> colors, uint64_t image_set_epoch);
++	[[nodiscard]] bool             ImageReplaced(const TextureBinding& binding);
+ 	void CommitBindings(CommandBuffer& buffer, vk::PipelineBindPoint pipeline_bind_point,
+ 	                    const PipelineCache::Pipeline&     pipeline,
+ 	                    std::span<PreparedBindings* const> bindings);

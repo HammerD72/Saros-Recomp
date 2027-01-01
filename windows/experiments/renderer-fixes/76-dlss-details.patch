@@ -1,0 +1,317 @@
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/render.h b/source/core/kyty/graphics/host_gpu/renderer/render.h
+index 5c930c6a6fcf6e913688c77a7bdc2b50d19d36d0..2984d2d71f09a898e794d935f3bdd287c41fe4d9 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/render.h
++++ b/source/core/kyty/graphics/host_gpu/renderer/render.h
+@@ -705,6 +705,7 @@ private:
+ 		uint64_t         context;
+ 		Dlss::Creation   creation;
+ 		UpscalerFeature* feature;
++		bool             skipped = false; // the last picture was scaled plainly: its history has a gap
+ 	};
+ 
+ 	RenderContext&                        m_context;
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/renderPssr.cpp b/source/core/kyty/graphics/host_gpu/renderer/renderPssr.cpp
+index 2d5fbf51e18af56de035047d736e7fe363eaf336..c4b6e83165ee829c1e49f4c1bc9f548779c2fbba 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/renderPssr.cpp
++++ b/source/core/kyty/graphics/host_gpu/renderer/renderPssr.cpp
+@@ -1,4 +1,5 @@
+ #include "common/assert.h"
++#include "common/logging/log.h"
+ #include "common/threads.h"
+ #include "gpu_blit_shaders/gpu_pssr_linear_spv.h"
+ #include "graphics/guest_gpu/pssr.h"
+@@ -15,6 +16,7 @@
+ #include <array>
+ #include <mutex>
+ #include <optional>
++#include <utility>
+ 
+ namespace Libs::Graphics {
+ namespace {
+@@ -37,6 +39,33 @@ void MemoryBarrier(vk::CommandBuffer command) {
+ 
+ std::mutex g_upscaler_mutex;
+ 
++// Says why a picture was scaled plainly although DLSS or FSR is there, when the reason changes.
++void NotePlainScaling(const Pssr::Request& request, const uint32_t (&channels)[4]) {
++	const auto empty = [](const uint32_t (&words)[8]) {
++		ShaderTextureResource descriptor {};
++		std::copy_n(words, 8, descriptor.fields);
++		return descriptor.IsNull();
++	};
++	const char* reason = "no mode takes its size";
++	if ((request.flags & Pssr::kSpatialOnly) != 0) {
++		reason = "the game's motion or depth has a form that cannot be read";
++	} else if (empty(request.depth)) {
++		reason = "it has no depth";
++	} else if (empty(request.motion)) {
++		reason = "it has no motion";
++	} else if (channels[0] != 0 || channels[1] != 1 || channels[2] != 2) {
++		reason = "its colours are in another order";
++	}
++	static const char* last  = nullptr;
++	static uint32_t    lines = 0;
++	if (reason != last && lines < 16) {
++		lines++;
++		Log::WriteToConsoleAndLog(fmt::format("WARNING: upscaler: a picture of {}x{} is scaled plainly: {}.\n",
++		                                      request.width, request.height, reason));
++	}
++	last = reason;
++}
++
+ struct LinearPssr {
+ 	vk::PipelineLayout layout;
+ 	vk::Pipeline       pipeline;
+@@ -122,6 +151,7 @@ RenderExecutor::UpscalerFeature* RenderExecutor::UpscalerFeatureFor(const Pssr::
+ 		context->feature  = new UpscalerFeature {.creation = *creation};
+ 		reset             = true;
+ 	}
++	reset |= std::exchange(context->skipped, false);
+ 	return context->feature;
+ }
+ 
+@@ -365,6 +395,14 @@ void RenderExecutor::ProcessPssr(CommandBuffer& buffer, const Pssr::Request& req
+ 			return;
+ 		}
+ 	}
++	if (Upscaler::Enabled()) {
++		if (const auto context = std::ranges::find(m_upscaler_contexts, request.context,
++		                                           &UpscalerContext::context);
++		    context != m_upscaler_contexts.end()) {
++			context->skipped = true;
++		}
++		NotePlainScaling(request, parameters.output_channels);
++	}
+ 	{
+ 		const SarosBucketScope pssr_scope(m_context, command, SarosBucket::Pssr, 0);
+ 		command.Custom([linear](vk::CommandBuffer vk_command) { linear.Record(vk_command); });
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/upscaler/dlss.cpp b/source/core/kyty/graphics/host_gpu/renderer/upscaler/dlss.cpp
+index b76c49c2931977578a17bb38b7f3876539b93bf1..edb6f1e7ca4771bc04e68d3d666b8da35bae714e 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/upscaler/dlss.cpp
++++ b/source/core/kyty/graphics/host_gpu/renderer/upscaler/dlss.cpp
+@@ -10,9 +10,11 @@
+ #include <algorithm>
+ #include <array>
+ #include <atomic>
++#include <filesystem>
+ #include <span>
+ #include <string>
+ #include <string_view>
++#include <system_error>
+ 
+ #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+ #include <windows.h>
+@@ -168,6 +170,13 @@ std::optional<Creation> Choose(Parameter& capabilities, const Pssr::Request& req
+ 			read("DLSS.Get.Dynamic.Min.Render.Height", creation.min_height);
+ 			read("DLSS.Get.Dynamic.Max.Render.Width", creation.max_width);
+ 			read("DLSS.Get.Dynamic.Max.Render.Height", creation.max_height);
++			// The game never draws more than its picture holds. DLSS makes its buffers for the largest
++			// size it is told, and with some of its models each picture then costs as much time as
++			// that size.
++			creation.max_width =
++			    std::min(creation.max_width, std::max(optimal_width, inputs.color.width));
++			creation.max_height =
++			    std::min(creation.max_height, std::max(optimal_height, inputs.color.height));
+ 		}
+ 		const auto distance =
+ 		    std::max(optimal_width, request.width) - std::min(optimal_width, request.width);
+@@ -199,6 +208,8 @@ void SetCreation(Parameter& parameters, const Creation& creation, uint32_t prese
+ 	parameters.Set("OutHeight", creation.output_height);
+ 	parameters.Set("PerfQualityValue", creation.mode);
+ 	parameters.Set("DLSS.Feature.Create.Flags", flags);
++	// Without this NGX keeps the memory of a released feature until the end.
++	parameters.Set("FreeMemOnReleaseFeature", 1);
+ 	for (const char* hint:
+ 	     {"DLSS.Hint.Render.Preset.DLAA", "DLSS.Hint.Render.Preset.Quality",
+ 	      "DLSS.Hint.Render.Preset.Balanced", "DLSS.Hint.Render.Preset.Performance",
+@@ -231,7 +242,11 @@ void SetEvaluation(Parameter& parameters, const Pssr::Request& request, Inputs&
+ }
+ 
+ void Load() {
+-	if (!Config::Ps5ProEnabled() || Config::GetPssrUpscaler() != Config::PssrUpscaler::DLSS) {
++	if (Config::GetPssrUpscaler() != Config::PssrUpscaler::DLSS) {
++		return;
++	}
++	if (!Config::Ps5ProEnabled()) {
++		Warn("KYTY_TRINITY=1 is missing");
+ 		return;
+ 	}
+ 	if (Config::GetDlssFolder().empty()) {
+@@ -285,9 +300,13 @@ void Init(const GraphicContext& graphics, PFN_vkGetInstanceProcAddr get_instance
+ 	static const std::wstring      path = Config::GetDlssFolder().wstring();
+ 	static const wchar_t* const    paths[] {path.c_str()};
+ 	static const FeatureCommonInfo info {.paths = paths, .path_count = 1};
++	// NGX has to write into its data folder, and the folder with the model may be read-only.
++	std::error_code            error;
++	static const std::wstring  data = std::filesystem::current_path(error).wstring();
+ 	const auto                     folder = Common::PathToString(Config::GetDlssFolder());
+ 	if (const auto result = g_api.init(
+-	        PROJECT_ID, ENGINE_CUSTOM, "1.0", paths[0], static_cast<VkInstance>(graphics.instance),
++	        PROJECT_ID, ENGINE_CUSTOM, "1.0", data.empty() ? paths[0] : data.c_str(),
++	        static_cast<VkInstance>(graphics.instance),
+ 	        static_cast<VkPhysicalDevice>(graphics.physical_device),
+ 	        static_cast<VkDevice>(graphics.device), get_instance_proc_addr, get_device_proc_addr,
+ 	        SDK_VERSION, &info);
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/upscaler/upscaler.cpp b/source/core/kyty/graphics/host_gpu/renderer/upscaler/upscaler.cpp
+index 53cf51af44ba7d1aaf6429d8556372594e8fe5c0..07329cdd0d9a5090b1bf1819fffcfc7a4f5d201a 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/upscaler/upscaler.cpp
++++ b/source/core/kyty/graphics/host_gpu/renderer/upscaler/upscaler.cpp
+@@ -1,7 +1,15 @@
+ #include "graphics/host_gpu/renderer/upscaler/upscaler.h"
+ 
++#include "common/emulatorConfig.h"
++#include "common/logging/log.h"
+ #include "graphics/host_gpu/renderer/upscaler/fsr.h"
+ 
++#include <cstdlib>
++
++#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
++#include <windows.h>
++#endif
++
+ namespace Libs::Graphics::Upscaler {
+ namespace {
+ 
+@@ -39,6 +47,28 @@ bool Enabled() {
+ 	return Dlss::Capabilities() != nullptr || Fsr::Enabled();
+ }
+ 
++void Announce() {
++#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
++	// Plain scaling looks worse than the game's own upscaler: only for those who name it.
++	const bool linear = Config::Ps5ProEnabled() &&
++	                    Config::GetPssrUpscaler() == Config::PssrUpscaler::Linear &&
++	                    std::getenv("KYTY_PSSR_UPSCALER") != nullptr;
++	if (!Enabled() && !linear) {
++		return;
++	}
++	if (const auto library = GetModuleHandleW(L"libScePsml_debug.prx"); library != nullptr) {
++		if (const auto ready = reinterpret_cast<void (*)()>(
++		        reinterpret_cast<void*>(GetProcAddress(library, "KytyUpscalerReady")));
++		    ready != nullptr) {
++			ready();
++			return;
++		}
++	}
++	Log::WriteToConsoleAndLog("WARNING: upscaler: the libScePsml_debug.prx of this kit makes no use of "
++	                          "it; the game keeps its own upscaler.\n");
++#endif
++}
++
+ std::optional<Dlss::Creation> Choose(const Pssr::Request& request, const Dlss::Inputs& inputs) {
+ 	return Fsr::Enabled() ? Fsr::Choose(request, inputs)
+ 	                      : Dlss::Choose(*Dlss::Capabilities(), request, inputs);
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/upscaler/upscaler.h b/source/core/kyty/graphics/host_gpu/renderer/upscaler/upscaler.h
+index 991b78ad424c6c4e885b2b69a240075c341bb3cc..d992f1f90e77aa576ef64dbc4bc830eba9f188b9 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/upscaler/upscaler.h
++++ b/source/core/kyty/graphics/host_gpu/renderer/upscaler/upscaler.h
+@@ -15,6 +15,9 @@ public:
+ };
+ 
+ [[nodiscard]] bool                          Enabled();
++// Tells libScePsml_debug.prx, the library that the game's plugin for this upscaler talks to, that its
++// requests are welcome. Until then the library keeps the plugin closed, and the game its own upscaler.
++void                                        Announce();
+ [[nodiscard]] std::optional<Dlss::Creation> Choose(const Pssr::Request& request,
+                                                    const Dlss::Inputs&  inputs);
+ [[nodiscard]] std::unique_ptr<Feature> Create(vk::CommandBuffer     command,
+diff --git a/source/core/kyty/graphics/presentation/window/vulkanWindow.cpp b/source/core/kyty/graphics/presentation/window/vulkanWindow.cpp
+index 99e8141bf16c0aa0705c947a95fd18b4db2096d1..6d709ec41fd77fa31c37842b204081d88675144a 100644
+--- a/source/core/kyty/graphics/presentation/window/vulkanWindow.cpp
++++ b/source/core/kyty/graphics/presentation/window/vulkanWindow.cpp
+@@ -16,6 +16,7 @@
+ #endif
+ #include "graphics/host_gpu/renderer/upscaler/dlss.h"
+ #include "graphics/host_gpu/renderer/upscaler/fsr.h"
++#include "graphics/host_gpu/renderer/upscaler/upscaler.h"
+ #include "graphics/host_gpu/vulkanCommon.h"
+ #include "graphics/host_gpu/renderer/physicalVulkanJournal.h"
+ #include "graphics/presentation/openxrHeadset.h"
+@@ -496,7 +497,6 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
+ 		supported.unlink<vk::PhysicalDeviceShaderFloat8FeaturesEXT>();
+ 	}
+ 	Vr::OpenXrAppendExtensions(device_extensions, available_extensions, true);
+-	Dlss::AppendExtensions(device_extensions, available_extensions, true);
+ 	physical_device.getFeatures2(&supported2);
+ 	const bool barycentric_supported = barycentric.fragmentShaderBarycentric == VK_TRUE;
+ 	const bool ray_query_enabled =
+@@ -781,6 +781,9 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
+ 			break;
+ 		}
+ 	}
++	// Those of DLSS come last, so that they can be left out again.
++	const auto without_dlss = device_extensions.size();
++	Dlss::AppendExtensions(device_extensions, available_extensions, true);
+ 	const auto                 extension_count = static_cast<uint32_t>(device_extensions.size());
+ 	const vk::DeviceCreateInfo create_info {.queueCreateInfoCount    = queue_create_count,
+ 	                                        .pQueueCreateInfos       = queue_create_infos.data(),
+@@ -865,8 +868,22 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
+ 		device_info.pNext   = &fault_enabled;
+ 	}
+ 	vk::Device device = nullptr;
+-	RequireVulkanSuccess(physical_device.createDevice(&create.get(), nullptr, &device),
+-	                     "vkCreateDevice");
++	auto result = physical_device.createDevice(&create.get(), nullptr, &device);
++	if (result != vk::Result::eSuccess && device_extensions.size() > without_dlss) {
++		// NVIDIA's driver refuses the device when it finds too little free address space for them.
++		Log::WriteToConsoleAndLog(
++		    fmt::format("WARNING: DLSS: the driver makes no device with its extensions ({}); the game "
++		                "runs without DLSS.\n",
++		                vk::to_string(result)));
++		device_extensions.resize(without_dlss);
++		auto& device_info                   = create.get<vk::DeviceCreateInfo>();
++		device_info.enabledExtensionCount   = static_cast<uint32_t>(device_extensions.size());
++		device_info.ppEnabledExtensionNames = device_extensions.data();
++		Dlss::Shutdown();
++		device = nullptr;
++		result = physical_device.createDevice(&create.get(), nullptr, &device);
++	}
++	RequireVulkanSuccess(result, "vkCreateDevice");
+ 	if (graphics.amd_shader_info_enabled) {
+ 		graphics.fn_get_shader_info =
+ 		    reinterpret_cast<PFN_vkGetShaderInfoAMD>(device.getProcAddr("vkGetShaderInfoAMD"));
+@@ -1209,6 +1226,7 @@ void WindowContext::CreateVulkan() {
+ 	Dlss::Init(graphic_ctx, VULKAN_HPP_DEFAULT_DISPATCHER.vkGetInstanceProcAddr,
+ 	           VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr);
+ 	Fsr::Init(graphic_ctx, VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr);
++	Upscaler::Announce();
+ 
+ 	if (!graphic_ctx.CreateAllocator()) {
+ 		EXIT("Could not create Vulkan memory allocator");
+diff --git a/source/core/libs/prx/libSceAgcDriver/KytyShim/src/Config.cpp b/source/core/libs/prx/libSceAgcDriver/KytyShim/src/Config.cpp
+index a0ab1c889453d930ec9e4334df50e0b64e2a42a8..74beefbaf9927ed98a8b9557a43dc1b21b4da317 100644
+--- a/source/core/libs/prx/libSceAgcDriver/KytyShim/src/Config.cpp
++++ b/source/core/libs/prx/libSceAgcDriver/KytyShim/src/Config.cpp
+@@ -16,6 +16,7 @@
+ #include <cstdint>
+ #include <cstdio>
+ #include <cstdlib>
++#include <cstring>
+ #include <filesystem>
+ #include <mutex>
+ #include <stdexcept>
+@@ -102,6 +103,15 @@ const char* Read(const char* variable, std::string& applied) {
+     return value;
+ }
+ 
++// The narrow environment loses the letters that are not in the code page of the system.
++std::filesystem::path PathOf(const char* variable, const char* value) {
++#ifdef _WIN32
++    const std::wstring name(variable, variable + std::strlen(variable));
++    if (const wchar_t* wide = _wgetenv(name.c_str()); wide != nullptr) return std::filesystem::path(wide);
++#endif
++    return std::filesystem::path(value);
++}
++
+ template <typename Integer>
+ bool ParseInteger(std::string_view text, Integer& out) {
+     Integer value = 0;
+@@ -171,7 +181,7 @@ Options OptionsFromEnvironment(std::string& applied) {
+         EXIT("KytyShim: %s\n", error.what());
+     }
+     for (const auto& path : Paths) {
+-        if (const char* value = Read(path.variable, applied)) options.*path.field = std::filesystem::path(value);
++        if (const char* value = Read(path.variable, applied)) options.*path.field = PathOf(path.variable, value);
+     }
+     if (const char* value = Read("KYTY_GPU", applied); value != nullptr && !ParseInteger(value, options.gpu_index)) EXIT("KytyShim: KYTY_GPU=%s is not a GPU index\n", value);
+     if (const char* value = Read("KYTY_DLSS_PRESET", applied); value != nullptr) {

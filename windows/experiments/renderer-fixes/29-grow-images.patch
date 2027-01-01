@@ -1,0 +1,43 @@
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp b/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp
+index 1f128b4ddd3a440bbd801c0a289e7cbc862458eb..34c796b53cfbdf840341dae5b84b053b6b83cd08 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp
++++ b/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp
+@@ -1323,6 +1323,22 @@ void TextureCache::RefreshCopySource(ImageId id) {
+ 	}
+ }
+ 
++// Whether RefreshCopySource can bring the image up to date. It stops the game for one that it cannot.
++static bool RefreshesAsCopySource(const Image& image) {
++	return image.info.samples == 1 && image.backing.samples == 1 &&
++	       image.info.metadata.compression == VideoOutCompression::Uncompressed;
++}
++
++// KYTY_GROW_IMAGES=0: an image with fewer layers than a lookup asks for is freed together with what the GPU drew
++// into it, as before, to compare.
++static bool GrowsImages() {
++	static const bool on = [] {
++		const char* value = std::getenv("KYTY_GROW_IMAGES");
++		return value == nullptr || value[0] != '0';
++	}();
++	return on;
++}
++
+ static bool DepthColorCopyCompatible(vk::Format depth, vk::Format color) {
+ 	switch (depth) {
+ 		case vk::Format::eD16Unorm:
+@@ -3827,8 +3843,13 @@ ImageId TextureCache::FindImageImpl(ImageDesc& desc, bool exact_format, bool spe
+ 				if (KeepsBoundDepth(desc.type, resolved)) {
+ 					return NullForBoundDepth(desc, resolved);
+ 				}
+-				FreeImage(result);
+-				result = {};
++				if (GrowsImages() && resolved.IsGpuModified() && RefreshesAsCopySource(resolved) &&
++				    resolved.info.resources.levels == desc.info.resources.levels) {
++					result = ExpandImage(desc.info, result);
++				} else {
++					FreeImage(result);
++					result = {};
++				}
+ 			}
+ 		}
+ 		if (result && same_backing && desc.type != BindingType::VideoOut) {

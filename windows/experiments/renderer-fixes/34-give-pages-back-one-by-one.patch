@@ -1,0 +1,137 @@
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.cpp b/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.cpp
+index 481d8379afaa9b2974ee7c65a4363fc1b94824a4..8d72d1fc7b5d5481fa47cfb572d8069e139af50c 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.cpp
++++ b/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.cpp
+@@ -144,6 +144,7 @@ struct ReadbackStats {
+ 	std::atomic<uint64_t> host_fast_waited {0};
+ 	std::atomic<uint64_t> dma_alias_made {0};
+ 	std::atomic<uint64_t> shared_left_out {0};
++	std::atomic<uint64_t> notes_split {0};
+ 	std::atomic<uint64_t> fault_read_ahead_cuts {0};
+ 	std::atomic<bool>     line_overflow {false};
+ 	std::atomic<int64_t>  last_line {0};
+@@ -2551,6 +2552,7 @@ void BufferCache::LogReadbackSummary() {
+ 	const auto host_fast_wait  = stats.host_fast_waited.exchange(0, std::memory_order_relaxed);
+ 	const auto dma_alias       = stats.dma_alias_made.exchange(0, std::memory_order_relaxed);
+ 	const auto shared_left_out = stats.shared_left_out.exchange(0, std::memory_order_relaxed);
++	const auto notes_split     = stats.notes_split.exchange(0, std::memory_order_relaxed);
+ 	if (cp_reads + other_reads + staged + replayed == 0) {
+ 		return;
+ 	}
+@@ -2564,13 +2566,13 @@ void BufferCache::LogReadbackSummary() {
+ 	    "the execution thread, {:.3f} s self-releasing; {} released without waiting, the faulted instruction replayed on "
+ 	    "the copy {} times and waiting for the release {} times){}\n"
+ 	    "[kyty-readback-opt] transfer={} (gt_sub={}) fb_noslot={} fb_gfx={} join_pre={} join_in={} self_r={} self_w={} "
+-	    "aborted={} pred_waits={} wm_hits={} wm_bypassed={} host_fast={} (waited={}) dma_alias={} shared_left_out={}\n",
++	    "aborted={} pred_waits={} wm_hits={} wm_bypassed={} host_fast={} (waited={}) dma_alias={} shared_left_out={} notes_split={}\n",
+ 	    seconds(static_cast<uint64_t>(now - last)), cp_reads, seconds(cp_ns), ordered, seconds(ordered_ns), not_waited,
+ 	    staged, other_reads, seconds(other_ns), gpu_bytes, false_share, replayed, seconds(dispatch_ns), seconds(wait_ns),
+ 	    seconds(release_ns), seconds(self_release_ns), async_rel, replayed_cp, waited_cp,
+ 	    stats.line_overflow.load(std::memory_order_relaxed) ? "; GPU line table overflowed" : "",
+ 	    rb_transfer, rb_gt_sub, rb_no_slot, rb_fb_gfx, rb_join_pre, rb_join_in, rb_self_r, rb_self_w,
+-	    rb_aborted, rb_pred_waits, wm_hits, wm_bypassed, host_fast_rel, host_fast_wait, dma_alias, shared_left_out));
++	    rb_aborted, rb_pred_waits, wm_hits, wm_bypassed, host_fast_rel, host_fast_wait, dma_alias, shared_left_out, notes_split));
+ }
+ 
+ bool BufferCache::HasActiveReadbackTicket(uint64_t vaddr, uint64_t size) {
+@@ -2783,6 +2785,18 @@ bool BufferCache::TryFastHostReadback(uint64_t req_begin, uint64_t req_end, bool
+ 	return false;
+ }
+ 
++// A read of the game that takes back pages from the GPU treats every page by itself. RC3 took a group of pages as a whole
++// in two places. When the GPU had written to one page of the group again, the others kept a note of GPU bytes although the
++// game had them back. A read of the page behind such a note was then never let through: its release found the note, did
++// nothing, and the same read failed again, for ever. KYTY_RELEASE_SINGLE_PAGES=0 is the old way.
++static bool ReleasesSinglePages() {
++	static const bool on = [] {
++		const char* value = std::getenv("KYTY_RELEASE_SINGLE_PAGES");
++		return value == nullptr || value[0] != '0';
++	}();
++	return on;
++}
++
+ void BufferCache::DrainSelfReleasedHostRanges() {
+ 	if (!m_has_self_released_host.load(std::memory_order_acquire)) {
+ 		return;
+@@ -2805,18 +2819,31 @@ void BufferCache::DrainSelfReleasedHostRanges() {
+ 			continue;
+ 		}
+ 		Common::SmallVector<ClearRange, 32> to_clear;
+-		m_gpu_modified_ranges.ForEachInRange(item.begin, item.end - item.begin,
+-		                                     [&](uint64_t start, uint64_t end) {
+-			                                     for (const auto& [pending, bytes]: m_pending_writes) {
+-				                                     if (pending < end && start < pending + bytes) {
+-					                                     return;
+-				                                     }
+-			                                     }
+-			                                     const auto latest = m_write_ticks.Latest(start, end);
+-			                                     if (latest <= item.tick) {
+-				                                     to_clear.push_back({start, end});
+-			                                     }
+-		                                     });
++		const auto written_again = [&](uint64_t start, uint64_t end) {
++			for (const auto& [pending, bytes]: m_pending_writes) {
++				if (pending < end && start < pending + bytes) {
++					return true;
++				}
++			}
++			return m_write_ticks.Latest(start, end) > item.tick;
++		};
++		m_gpu_modified_ranges.ForEachInRange(item.begin, item.end - item.begin, [&](uint64_t start, uint64_t end) {
++			if (!written_again(start, end)) {
++				to_clear.push_back({start, end});
++				return;
++			}
++			if (!ReleasesSinglePages()) {
++				return;
++			}
++			for (auto page = Common::AlignDown(start, TRACKER_PAGE_SIZE); page < end; page += TRACKER_PAGE_SIZE) {
++				const auto first = std::max(start, page);
++				const auto last  = std::min(end, page + TRACKER_PAGE_SIZE);
++				if (!written_again(first, last)) {
++					to_clear.push_back({first, last});
++					g_readback_stats.notes_split.fetch_add(1, std::memory_order_relaxed);
++				}
++			}
++		});
+ 		for (const auto& [start, end]: to_clear) {
+ 			if (m_gpu_modified_ranges.Subtract(start, end - start)) {
+ 				NoteGpuModifiedChange(start, end - start, false);
+@@ -4140,13 +4167,32 @@ void BufferCache::ReleaseReadback(uint64_t vaddr, uint64_t size, uint64_t pages_
+                                   uint64_t pages_end, uint64_t tick, bool is_write) {
+ 	std::erase_if(m_inflight_readbacks,
+ 	              [tick](const InFlightReadback& readback) { return readback.tick <= tick; });
+-	if (InFlightReadbackTick(pages_begin, pages_end) != 0 ||
+-	    HasActiveReadbackTicket(pages_begin, pages_end - pages_begin) ||
+-	    m_gpu_modified_ranges.Intersects(pages_begin, pages_end - pages_begin)) {
++	const auto held = [this](uint64_t begin, uint64_t end) {
++		return InFlightReadbackTick(begin, end) != 0 || HasActiveReadbackTicket(begin, end - begin) ||
++		       m_gpu_modified_ranges.Intersects(begin, end - begin);
++	};
++	bool wanted = true;
++	bool stale  = false; // a page beside it has a note of GPU bytes, but the game has the page
++	if (!held(pages_begin, pages_end)) {
++		UnmarkGpuModified(pages_begin, pages_end - pages_begin);
++	} else if (!ReleasesSinglePages()) {
+ 		return;
++	} else {
++		for (auto page = pages_begin; page < pages_end; page += TRACKER_PAGE_SIZE) {
++			if (!held(page, page + TRACKER_PAGE_SIZE)) {
++				UnmarkGpuModified(page, TRACKER_PAGE_SIZE);
++				continue;
++			}
++			wanted &= page >= vaddr + size || vaddr >= page + TRACKER_PAGE_SIZE;
++			stale |= m_gpu_modified_ranges.Intersects(page, TRACKER_PAGE_SIZE) &&
++			         !m_memory_tracker.IsRegionGpuModified(page, TRACKER_PAGE_SIZE);
++		}
++		if (tick == 0 && wanted && stale) {
++			Common::HackNotice::Report("a page was given back beside one with an old note", "BufferCache::ReleaseReadback", 0, vaddr,
++			                           "without this the same read of the game fails for ever");
++		}
+ 	}
+-	UnmarkGpuModified(pages_begin, pages_end - pages_begin);
+-	if (is_write) {
++	if (is_write && wanted) {
+ 		m_memory_tracker.MarkRegionAsCpuModified(vaddr, size);
+ 	}
+ }

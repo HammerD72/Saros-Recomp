@@ -1,0 +1,171 @@
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.cpp b/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.cpp
+index 8d72d1fc7b5d5481fa47cfb572d8069e139af50c..c77f83694049e560aac14a5b4978efb187c9ef28 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.cpp
++++ b/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.cpp
+@@ -913,6 +913,7 @@ BufferCache::~BufferCache() {
+ void BufferCache::InvalidateMemory(uint64_t vaddr, uint64_t size, bool guest_fault) {
+ 	if (TableSource::tracking.load(std::memory_order_relaxed))
+ 		TableSource::WriteRange(TableSource::Write::CpuInvalidation, vaddr, size);
++	EndlessLoop loop;
+ 	for (;;) {
+ 		bool gpu_modified = false;
+ 		m_memory_tracker.InvalidateRegion(vaddr, size, [&gpu_modified] { gpu_modified = true; });
+@@ -920,6 +921,73 @@ void BufferCache::InvalidateMemory(uint64_t vaddr, uint64_t size, bool guest_fau
+ 			return;
+ 		}
+ 		ReadMemory(vaddr, size, true, guest_fault);
++		if (loop.Again()) {
++			for (auto page = Common::AlignDown(vaddr, TRACKER_PAGE_SIZE); page < vaddr + size; page += TRACKER_PAGE_SIZE) {
++				if (m_memory_tracker.IsRegionGpuModified(page, TRACKER_PAGE_SIZE)) {
++					BreakEndlessFault(page, true, "taking memory back from the GPU");
++				}
++			}
++		}
++	}
++}
++
++// The game wants a page that is never given back to it, and would hang here. Says what is noted about the page, and gives
++// it back whatever that is. What the GPU wrote there is fetched first.
++void BufferCache::BreakEndlessFault(uint64_t vaddr, bool is_write, const char* where) {
++	const auto page = Common::AlignDown(vaddr, TRACKER_PAGE_SIZE);
++	const auto end  = page + TRACKER_PAGE_SIZE;
++	const auto work = [this, page, end, vaddr, is_write, where] {
++		bool pending = false;
++		for (const auto& [start, bytes]: m_pending_writes) {
++			pending |= start < end && page < start + bytes;
++		}
++		const auto  notes    = [this](uint64_t at) { return m_gpu_modified_ranges.Intersects(at, TRACKER_PAGE_SIZE) ? 1 : 0; };
++		const auto* owner    = m_page_table.Find(page >> PageTable::kPageBits);
++		auto*       buffer   = owner != nullptr && *owner ? &m_slot_buffers[*owner] : nullptr;
++		const bool  has_note = notes(page) != 0;
++		const bool  ticket   = HasActiveReadbackTicket(page, TRACKER_PAGE_SIZE);
++		static uint32_t reports = 0;
++		if (++reports <= 40) {
++			std::fprintf(stderr,
++			             "[endless-fault] the same %s of the game at %#llx failed for ever (%s), so its page is given back by "
++			             "force: marked as written by the GPU: %d, notes of such bytes: %d (page before: %d, after: %d), marks "
++			             "there: %d, %d, read-back in flight until tick %llu, active ticket: %d, write not submitted yet: %d, last "
++			             "write in tick %llu (current %llu, GPU at %llu), ",
++			             is_write ? "write" : "read", static_cast<unsigned long long>(vaddr), where,
++			             m_memory_tracker.IsRegionGpuModified(page, TRACKER_PAGE_SIZE) ? 1 : 0, has_note ? 1 : 0,
++			             notes(page - TRACKER_PAGE_SIZE), notes(end),
++			             m_memory_tracker.IsRegionGpuModified(page - TRACKER_PAGE_SIZE, TRACKER_PAGE_SIZE) ? 1 : 0,
++			             m_memory_tracker.IsRegionGpuModified(end, TRACKER_PAGE_SIZE) ? 1 : 0,
++			             static_cast<unsigned long long>(InFlightReadbackTick(page, end)), ticket ? 1 : 0, pending ? 1 : 0,
++			             static_cast<unsigned long long>(m_write_ticks.Latest(page, end)),
++			             static_cast<unsigned long long>(m_scheduler.CurrentTick()),
++			             static_cast<unsigned long long>(m_scheduler.GetMasterSemaphore().KnownGpuTick()));
++			if (buffer != nullptr) {
++				std::fprintf(stderr, "buffer %#llx +%#llx%s, texture there: %d\n",
++				             static_cast<unsigned long long>(buffer->CpuAddress()), static_cast<unsigned long long>(buffer->Size()),
++				             buffer->IsHostMemory() ? " in the game's own memory" : "",
++				             m_texture_cache.IsRegionGpuModified(page, TRACKER_PAGE_SIZE) ? 1 : 0);
++			} else {
++				std::fprintf(stderr, "no buffer, texture there: %d\n",
++				             m_texture_cache.IsRegionGpuModified(page, TRACKER_PAGE_SIZE) ? 1 : 0);
++			}
++		}
++		if (buffer != nullptr && has_note && !ticket && buffer->IsInBounds(page, TRACKER_PAGE_SIZE)) {
++			(void)DownloadBufferMemory<false>(*buffer, page, TRACKER_PAGE_SIZE);
++		}
++		if (m_gpu_modified_ranges.Subtract(page, TRACKER_PAGE_SIZE)) {
++			NoteGpuModifiedChange(page, TRACKER_PAGE_SIZE, false);
++		}
++		ForgetColorMetadataChecks(page, TRACKER_PAGE_SIZE);
++		UnmarkGpuModified(page, TRACKER_PAGE_SIZE);
++		if (is_write) {
++			m_memory_tracker.MarkRegionAsCpuModified(page, TRACKER_PAGE_SIZE);
++		}
++	};
++	if (GuestGpu::IsGpuThread()) {
++		work();
++	} else {
++		m_scheduler.Context().GetGpu().SendUrgentCommandSync(work);
+ 	}
+ }
+ 
+@@ -2898,7 +2966,12 @@ void BufferCache::ReadMemoryAsyncTimed(uint64_t vaddr, uint64_t size, bool is_wr
+ 			counter.fetch_add(static_cast<uint64_t>(SteadyNs() - since), std::memory_order_relaxed);
+ 		}
+ 	};
++	EndlessLoop loop;
+ 	for (;;) {
++		if (loop.Again()) {
++			BreakEndlessFault(vaddr, is_write, "waiting for its data");
++			return;
++		}
+ 		if (auto joined = FindOverlappingTicket(req_begin, req_end, is_write)) {
+ 			const auto wait_start = SteadyNs();
+ 			joined->WaitForState(ReadbackTicket::Released);
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.h b/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.h
+index 888cc6dbe2d534a963d8ae1ab8e786953783af15..f7ea929def9bc9e07aa897d19058bd4c8ddba0a1 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.h
++++ b/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.h
+@@ -46,6 +46,33 @@ enum class HackMark : uint32_t {
+ 	Count,
+ };
+ 
++// The same thing is tried again and again without a pause. Again() is true after a thousand times within half a second: no
++// work of the GPU takes part in that, so it would go on for ever. KYTY_BREAK_ENDLESS_FAULTS=0: never.
++class EndlessLoop {
++public:
++	[[nodiscard]] bool Again() noexcept {
++		static const bool on = [] {
++			const char* value = std::getenv("KYTY_BREAK_ENDLESS_FAULTS");
++			return value == nullptr || value[0] != '0';
++		}();
++		const auto now = std::chrono::steady_clock::now();
++		if (m_tries++ == 0) {
++			m_since = now;
++			return false;
++		}
++		if (now - m_since < std::chrono::milliseconds(500)) {
++			return false;
++		}
++		const bool endless = on && m_tries > 1000;
++		m_tries            = 0;
++		return endless;
++	}
++
++private:
++	uint32_t                              m_tries = 0;
++	std::chrono::steady_clock::time_point m_since;
++};
++
+ class BufferCache {
+ public:
+ 	static constexpr uint32_t CACHING_PAGEBITS  = 14;
+@@ -97,6 +124,7 @@ public:
+ 	KYTY_CLASS_NO_COPY(BufferCache);
+ 
+ 	void                   InvalidateMemory(uint64_t vaddr, uint64_t size, bool guest_fault = false);
++	void                   BreakEndlessFault(uint64_t vaddr, bool is_write, const char* where);
+ 	void                   InvalidateMemoryForWrite(uint64_t vaddr, uint64_t size);
+ 	struct SyncRegionRequest {
+ 		uint64_t address = 0, size = 0, cpu_epoch = 0, registration_epoch = 0;
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/renderContext.cpp b/source/core/kyty/graphics/host_gpu/renderer/renderContext.cpp
+index 9f8a3b89342e890a25fdb2ec63c811acaa621d1a..34ba8d6235a01238c155cfa6f023ed56eedcd00c 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/renderContext.cpp
++++ b/source/core/kyty/graphics/host_gpu/renderer/renderContext.cpp
+@@ -166,6 +166,21 @@ bool RenderContext::HandleFault(PageFaultAccess access, uint64_t fault_vaddr) no
+ 	if (WaitWriteBacks(fault_vaddr, fault_size)) {
+ 		return true;
+ 	}
++	// The same instruction of the game, on the same page, over and over: the page was handled each time, but it stays closed.
++	struct LastFault {
++		uint64_t    page = 0;
++		bool        write = false;
++		EndlessLoop loop;
++	};
++	static thread_local LastFault last_fault;
++	if (const auto page = Common::AlignDown(fault_vaddr, TRACKER_PAGE_SIZE);
++	    last_fault.page != page || last_fault.write != (access == PageFaultAccess::Write)) {
++		last_fault = {page, access == PageFaultAccess::Write, {}};
++	} else if (last_fault.loop.Again()) {
++		m_buffer_cache.BreakEndlessFault(fault_vaddr, last_fault.write, "its page stays closed");
++		m_page_manager.ReapplyProtection(page, TRACKER_PAGE_SIZE);
++		return true;
++	}
+ 	if (access == PageFaultAccess::Write && GuestGpu::IsGpuThread()) {
+ 		m_bda_generation++;
+ 		BdaSubmissionSync::NoteEmulatorWrite(fault_vaddr, 1);

@@ -1,0 +1,42 @@
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp b/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp
+index 151903a06eb1e434cb4c6f705ed5f92d85e5287d..4c6133435dca1e719e406361f8a60a128e75c5f4 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp
++++ b/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp
+@@ -3609,6 +3609,16 @@ void TextureCache::CollectIdleBlockCopiesLocked() {
+ 	}
+ }
+ 
++// KYTY_STALE_TABLE_TEXTURES=0: a table texture stays empty while any other table texture of another extent has an
++// image at its address, as before, to compare.
++static bool KeepsStaleTableTextures() {
++	static const bool on = [] {
++		const char* value = std::getenv("KYTY_STALE_TABLE_TEXTURES");
++		return value != nullptr && value[0] == '0';
++	}();
++	return on;
++}
++
+ ImageId TextureCache::FindImageImpl(ImageDesc& desc, bool exact_format, bool speculative,
+                                     ImageId* depth_source) {
+ 	ValidateImageViewDesc(desc);
+@@ -3720,6 +3730,8 @@ ImageId TextureCache::FindImageImpl(ImageDesc& desc, bool exact_format, bool spe
+ 					view_layer = overlap.layer;
+ 				}
+ 			}
++			// The game leaves T#s of textures it has freed in its table. The image of such a one holds nothing that
++			// guest memory does not have, and must not keep out the texture that has the memory now.
+ 			if (!result && desc.heap &&
+ 			    std::any_of(candidates.begin(), candidates.end(), [&](ImageId id) {
+ 				    const auto* image = m_slot_images.try_get(id);
+@@ -3727,7 +3739,10 @@ ImageId TextureCache::FindImageImpl(ImageDesc& desc, bool exact_format, bool spe
+ 					       image->heap_refs.load(std::memory_order_relaxed) != 0u &&
+ 					       image->info.data.address == desc.info.data.address &&
+ 					       image->info.type == desc.info.type &&
+-					       image->info.extent != desc.info.extent;
++					       image->info.extent != desc.info.extent &&
++					       (image->IsGpuModified() || image->binding.is_target ||
++					        image->binding.shader_write || image->usage.render_target ||
++					        KeepsStaleTableTextures());
+ 			    })) {
+ 				return {};
+ 			}

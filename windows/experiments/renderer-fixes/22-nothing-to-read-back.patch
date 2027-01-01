@@ -1,0 +1,17 @@
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.cpp b/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.cpp
+index 1cd58dc0daf87e6701f992aa290af5d02a2c3d2a..30910834d48e2d35fb73e3817faaf219308e8178 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.cpp
++++ b/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.cpp
+@@ -7736,9 +7736,9 @@ void BufferCache::RunGarbageCollector() {
+ 			return false;
+ 		}
+ 		if (dirty) {
+-			EXIT_NOT_IMPLEMENTED(
+-			    !DownloadBufferMemory<true>(buffer, buffer.CpuAddress(), buffer.Size()) &&
+-			    InFlightReadbackTick(buffer.CpuAddress(), buffer.CpuAddress() + buffer.Size()) == 0);
++			// False: nothing to read back. A page can still count as written by the GPU after a label or another small
++			// write of the command processor has taken the place of its last such byte (WriteAroundGpuWrites).
++			(void)DownloadBufferMemory<true>(buffer, buffer.CpuAddress(), buffer.Size());
+ 			dirty_buffers.push_back(id);
+ 		} else {
+ 			m_memory_tracker.MarkRegionAsCpuModified(buffer.CpuAddress(), buffer.Size());

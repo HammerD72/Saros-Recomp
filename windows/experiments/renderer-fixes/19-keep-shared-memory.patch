@@ -1,0 +1,131 @@
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.cpp b/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.cpp
+index 2b9429a502c47e09fb5bf3ed8b4e3dc9992c5fe1..1cd58dc0daf87e6701f992aa290af5d02a2c3d2a 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.cpp
++++ b/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.cpp
+@@ -142,6 +142,7 @@ struct ReadbackStats {
+ 	std::atomic<uint64_t> host_fast_released {0};
+ 	std::atomic<uint64_t> host_fast_waited {0};
+ 	std::atomic<uint64_t> dma_alias_made {0};
++	std::atomic<uint64_t> shared_left_out {0};
+ 	std::atomic<uint64_t> fault_read_ahead_cuts {0};
+ 	std::atomic<bool>     line_overflow {false};
+ 	std::atomic<int64_t>  last_line {0};
+@@ -2535,6 +2536,7 @@ void BufferCache::LogReadbackSummary() {
+ 	const auto host_fast_rel   = stats.host_fast_released.exchange(0, std::memory_order_relaxed);
+ 	const auto host_fast_wait  = stats.host_fast_waited.exchange(0, std::memory_order_relaxed);
+ 	const auto dma_alias       = stats.dma_alias_made.exchange(0, std::memory_order_relaxed);
++	const auto shared_left_out = stats.shared_left_out.exchange(0, std::memory_order_relaxed);
+ 	if (cp_reads + other_reads + staged + replayed == 0) {
+ 		return;
+ 	}
+@@ -2548,13 +2550,13 @@ void BufferCache::LogReadbackSummary() {
+ 	    "the execution thread, {:.3f} s self-releasing; {} released without waiting, the faulted instruction replayed on "
+ 	    "the copy {} times and waiting for the release {} times){}\n"
+ 	    "[kyty-readback-opt] transfer={} (gt_sub={}) fb_noslot={} fb_gfx={} join_pre={} join_in={} self_r={} self_w={} "
+-	    "aborted={} pred_waits={} wm_hits={} wm_bypassed={} host_fast={} (waited={}) dma_alias={}\n",
++	    "aborted={} pred_waits={} wm_hits={} wm_bypassed={} host_fast={} (waited={}) dma_alias={} shared_left_out={}\n",
+ 	    seconds(static_cast<uint64_t>(now - last)), cp_reads, seconds(cp_ns), ordered, seconds(ordered_ns), not_waited,
+ 	    staged, other_reads, seconds(other_ns), gpu_bytes, false_share, replayed, seconds(dispatch_ns), seconds(wait_ns),
+ 	    seconds(release_ns), seconds(self_release_ns), async_rel, replayed_cp, waited_cp,
+ 	    stats.line_overflow.load(std::memory_order_relaxed) ? "; GPU line table overflowed" : "",
+ 	    rb_transfer, rb_gt_sub, rb_no_slot, rb_fb_gfx, rb_join_pre, rb_join_in, rb_self_r, rb_self_w,
+-	    rb_aborted, rb_pred_waits, wm_hits, wm_bypassed, host_fast_rel, host_fast_wait, dma_alias));
++	    rb_aborted, rb_pred_waits, wm_hits, wm_bypassed, host_fast_rel, host_fast_wait, dma_alias, shared_left_out));
+ }
+ 
+ bool BufferCache::HasActiveReadbackTicket(uint64_t vaddr, uint64_t size) {
+@@ -3128,6 +3130,36 @@ void BufferCache::NoteGuestReadPages(uint64_t pages_begin, uint64_t pages_end) {
+ 	return;
+ }
+ 
++// Where a buffer is guest memory, the GPU's results are in place as soon as it is done, and a game thread takes a page back
++// by itself. A copy that is stored over such memory can only undo what the game or the GPU wrote there since it was made.
++// KYTY_KEEP_SHARED_MEMORY=0: such copies are stored as before, and the log says when one undoes something, to compare.
++static bool KeepsSharedMemory() {
++	static const bool on = [] {
++		const char* value = std::getenv("KYTY_KEEP_SHARED_MEMORY");
++		return value == nullptr || value[0] != '0';
++	}();
++	return on;
++}
++
++static void ReportUndoneWrite(const char* where, uint64_t address, const uint8_t* copy, uint64_t size) {
++	const auto* now = static_cast<const uint8_t*>(LibKernel::Memory::FindBackingPointer(address, size));
++	if (now == nullptr || std::memcmp(now, copy, size) == 0) {
++		return;
++	}
++	uint64_t undone = 0;
++	uint64_t first  = size;
++	for (uint64_t at = 0; at < size; at++) {
++		if (now[at] != copy[at]) {
++			undone++;
++			first = std::min(first, at);
++		}
++	}
++	char detail[96];
++	std::snprintf(detail, sizeof(detail), "%" PRIu64 " of %" PRIu64 " bytes were newer, the first at +0x%" PRIx64, undone,
++	              size, first);
++	Common::HackNotice::Report("read-back stored an old copy over shared memory", where, 0, address, detail);
++}
++
+ bool BufferCache::StartReadbackQueueRead(const Buffer& buffer, uint64_t vaddr, uint64_t size,
+                                          uint64_t pages_begin, uint64_t pages_end,
+                                          ReadbackQueueRead& read, bool followers,
+@@ -3198,6 +3230,10 @@ bool BufferCache::StartReadbackQueueRead(const Buffer& buffer, uint64_t vaddr, u
+ 			for (const auto& existing: read.followers) {
+ 				if (existing.page == page) return;
+ 			}
++			if (other.IsHostMemory() && KeepsSharedMemory()) {
++				g_readback_stats.shared_left_out.fetch_add(1, std::memory_order_relaxed);
++				return;
++			}
+ 			uint64_t latest       = m_device_address_tick;
+ 			bool     page_unknown = false;
+ 			m_gpu_modified_ranges.ForEachInRange(page, TRACKER_PAGE_SIZE,
+@@ -3223,6 +3259,7 @@ bool BufferCache::StartReadbackQueueRead(const Buffer& buffer, uint64_t vaddr, u
+ 			follower.page           = page;
+ 			follower.buffer_address = other.CpuAddress();
+ 			follower.source         = other.Handle();
++			follower.shared         = other.IsHostMemory();
+ 			needed                  = std::max(needed, latest);
+ 		};
+ 		if (readback_batch_all && pages_begin > buffer.CpuAddress()) {
+@@ -3518,6 +3555,10 @@ void BufferCache::FinishReadbackQueueRead(ReadbackQueueRead& read) {
+ 	}
+ 	for (const auto& follower: read.followers) {
+ 		for (const auto& copy: follower.copies) {
++			if (follower.shared) {
++				ReportUndoneWrite("BufferCache::FinishReadbackQueueRead", follower.buffer_address + copy.srcOffset,
++				                  mapped + copy.dstOffset, copy.size);
++			}
+ 			Libs::LibKernel::Memory::WriteBacking(follower.buffer_address + copy.srcOffset,
+ 			                                      mapped + copy.dstOffset, copy.size);
+ 		}
+@@ -6036,8 +6077,13 @@ bool BufferCache::TryReadMirrorLines(uint64_t vaddr, void* data, uint64_t size)
+ 			m_mirror->Invalidate(offset, chunk);
+ 			if (pending && TableSource::tracking.load(std::memory_order_relaxed))
+ 				TableSource::WaitedCopy(start, mapped + offset, chunk, wait, "mirror", true);
+-			std::memcpy(static_cast<uint8_t*>(data) + (start - vaddr), mapped + offset, chunk);
+-			Libs::LibKernel::Memory::WriteBacking(start, mapped + offset, chunk);
++			// Shared memory has these bytes already, or newer ones of the game: a page may have gone back during the wait.
++			const bool shared = InGuestMemoryBuffer(start, chunk);
++			if (!shared || !KeepsSharedMemory()) {
++				if (shared) ReportUndoneWrite("BufferCache::TryReadMirrorLines", start, mapped + offset, chunk);
++				std::memcpy(static_cast<uint8_t*>(data) + (start - vaddr), mapped + offset, chunk);
++				Libs::LibKernel::Memory::WriteBacking(start, mapped + offset, chunk);
++			}
+ 			start += chunk;
+ 		}
+ 	});
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.h b/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.h
+index 0cfa65b2d7d3a286c5ec640c732931b68dab5259..fe89bdc428af6e7a2ad235ac8912a6fe006aa135 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.h
++++ b/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.h
+@@ -740,6 +740,7 @@ private:
+ 			uint64_t                    page           = 0;
+ 			uint64_t                    buffer_address = 0;
+ 			vk::Buffer                  source         = nullptr;
++			bool                        shared         = false; // only with KYTY_KEEP_SHARED_MEMORY=0
+ 			std::vector<vk::BufferCopy> copies;
+ 		};
+ 		std::vector<Follower> followers;

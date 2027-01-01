@@ -1,0 +1,503 @@
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp b/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp
+index 4c6133435dca1e719e406361f8a60a128e75c5f4..e93359be59ae9b2c495c72bd74ed74b87e28018a 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp
++++ b/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp
+@@ -776,14 +776,14 @@ bool TextureCache::WasDiscardedTarget(const Image& image) const {
+ 	});
+ }
+ 
+-void TextureCache::PinImage(ImageId id) {
+-	if (auto* image = m_slot_images.try_get(id); image != nullptr) {
++void TextureCache::PinImage(TableImageRef ref) {
++	if (auto* image = ref.Get(m_slot_images); image != nullptr) {
+ 		image->table_pins++;
+ 	}
+ }
+ 
+-void TextureCache::UnpinImage(ImageId id) {
+-	if (auto* image = m_slot_images.try_get(id); image != nullptr && image->table_pins != 0) {
++void TextureCache::UnpinImage(TableImageRef ref) {
++	if (auto* image = ref.Get(m_slot_images); image != nullptr && image->table_pins != 0) {
+ 		image->table_pins--;
+ 	}
+ }
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.h b/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.h
+index a110cd2e2bf15874a823ca40f5ce613a85504373..2900a8d73fc3fb1ad2eb7ed42853743dfb7755ed 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.h
++++ b/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.h
+@@ -228,8 +228,8 @@ public:
+ 	[[nodiscard]] uint32_t ImageVersion(ImageId id) const noexcept {
+ 		return m_image_versions.Load(id.index);
+ 	}
+-	void PinImage(ImageId id);
+-	void UnpinImage(ImageId id);
++	void PinImage(TableImageRef ref);
++	void UnpinImage(TableImageRef ref);
+ 	void RunGarbageCollector();
+ 
+ private:
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/colorRenderTarget.cpp b/source/core/kyty/graphics/host_gpu/renderer/colorRenderTarget.cpp
+index 35761df5984993e752a5e5d7d3cc2dbac8ce5949..203d08c46ac5425109a9efc76989bda586cd4c00 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/colorRenderTarget.cpp
++++ b/source/core/kyty/graphics/host_gpu/renderer/colorRenderTarget.cpp
+@@ -87,7 +87,7 @@ void RenderExecutor::ResolveRenderColorTarget(CommandBuffer& buffer, RenderColor
+ 			if (entry.valid && std::memcmp(&entry.registers, &rt, sizeof(rt)) == 0) {
+ 				r          = entry.info;
+ 				r.image_id = m_context.GetTextureCache().FindImage(r.desc, exact_format);
+-				BindRenderTarget(r.image_id);
++				r.image_serial = BindRenderTarget(r.image_id).serial;
+ 				return;
+ 			}
+ 		}
+@@ -272,7 +272,7 @@ void RenderExecutor::ResolveRenderColorTarget(CommandBuffer& buffer, RenderColor
+ 	entry.info         = r;
+ 	entry.valid        = true;
+ 	r.image_id         = texture_cache.FindImage(r.desc, exact_format);
+-	BindRenderTarget(r.image_id);
++	r.image_serial = BindRenderTarget(r.image_id).serial;
+ }
+ 
+ }
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/colorRenderTarget.h b/source/core/kyty/graphics/host_gpu/renderer/colorRenderTarget.h
+index b202588464168aaf3c459fbc5fb92fa6b7a55d52..15251df8f92eec5cd8d771dfc8ab0799083e987c 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/colorRenderTarget.h
++++ b/source/core/kyty/graphics/host_gpu/renderer/colorRenderTarget.h
+@@ -14,11 +14,14 @@ namespace Libs::Graphics {
+ struct RenderColorInfo {
+ 	TextureCache::ImageDesc         desc;
+ 	ImageId                         image_id;
++	uint64_t                        image_serial     = 0;
+ 	uint32_t                        target_slot      = 0;
+ 	uint32_t                        guest_mip_level   = 0;
+ 	uint32_t                        guest_array_layer = 0;
+ 	Prospero::ColorComponentMapping export_mapping;
+ 
++	[[nodiscard]] TableImageRef TableImage() const { return {image_id, image_serial}; }
++
+ 	[[nodiscard]] vk::Extent2D Extent() const {
+ 		return {std::max(desc.info.extent.width >> guest_mip_level, 1u),
+ 		        std::max(desc.info.extent.height >> guest_mip_level, 1u)};
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/image/image.h b/source/core/kyty/graphics/host_gpu/renderer/image/image.h
+index 11db1929f78fa36852a6e083bc071a60bcc6d895..962cb3201c75e269e170a7dc257a42b6d38e338f 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/image/image.h
++++ b/source/core/kyty/graphics/host_gpu/renderer/image/image.h
+@@ -12,6 +12,7 @@
+ #include <array>
+ #include <atomic>
+ #include <compare>
++#include <cstdlib>
+ #include <limits>
+ #include <memory>
+ #include <mutex>
+@@ -40,6 +41,31 @@ enum class BufferModSource : uint8_t {
+ 	TableXpr,
+ };
+ 
++// Whether an image is known by its serial, not by its slot alone. KYTY_IMAGE_SERIALS=0 looks at the slot only, to compare.
++inline bool KnowsImagesBySerial() {
++	static const bool on = [] {
++		const char* value = std::getenv("KYTY_IMAGE_SERIALS");
++		return value == nullptr || value[0] != '0';
++	}();
++	return on;
++}
++
++// An image that was found earlier. The slot of a destroyed image goes to the next one that is created, so the slot alone can
++// name an unrelated image by now.
++struct TableImageRef {
++	ImageId  id;
++	uint64_t serial = 0;
++
++	bool operator==(const TableImageRef&) const = default;
++
++	// The image, or nullptr when it has been destroyed.
++	template <class Images>
++	[[nodiscard]] auto Get(Images& images) const {
++		auto* image = images.try_get(id);
++		return image != nullptr && (image->serial == serial || !KnowsImagesBySerial()) ? image : nullptr;
++	}
++};
++
+ struct CachedImageView {
+ 	ImageViewInfo info;
+ 	vk::ImageView view = nullptr;
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/pipeline/descriptors.cpp b/source/core/kyty/graphics/host_gpu/renderer/pipeline/descriptors.cpp
+index 1cd96cc9528ef7367a8de525652b295409a5b4b7..e0c2f47f0e138da280a5f17aa5f9742ad8222681 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/pipeline/descriptors.cpp
++++ b/source/core/kyty/graphics/host_gpu/renderer/pipeline/descriptors.cpp
+@@ -825,10 +825,10 @@ RenderExecutor::MakeTextureDescKey(const ShaderRecompiler::IR::ImageResource&
+ bool RenderExecutor::ReuseTextureLookup(TextureDescDerivation& derived, TextureBinding& binding) {
+ 	auto&       texture_cache = m_context.GetTextureCache();
+ 	auto&       found         = derived.found;
+-	auto*       image         = texture_cache.m_slot_images.try_get(found.id);
++	auto*       image         = found.image.Get(texture_cache.m_slot_images);
+ 	const auto& range         = found.desc.info.data;
+ 	if (image == nullptr || !image->registered || image->binding.needs_rebind ||
+-	    ImageLookupState::Of(found.id, *image) != found.state) {
++	    ImageLookupState::Of(found.image.id, *image) != found.state) {
+ 		found.valid = false;
+ 		return false;
+ 	}
+@@ -841,10 +841,11 @@ bool RenderExecutor::ReuseTextureLookup(TextureDescDerivation& derived, TextureB
+ 	}
+ 	image->tick_accessed_last = texture_cache.m_gc_tick;
+ 	texture_cache.TouchImage(*image);
+-	binding.image_id   = found.id;
+-	binding.image_view = found.view;
+-	binding.desc       = found.desc;
+-	binding.layout     = vk::ImageLayout::eUndefined;
++	binding.image_id     = found.image.id;
++	binding.image_serial = found.image.serial;
++	binding.image_view   = found.view;
++	binding.desc         = found.desc;
++	binding.layout       = vk::ImageLayout::eUndefined;
+ 	binding.mip_views.clear();
+ 	binding.lookup = &derived;
+ 	binding.reused = true;
+@@ -996,6 +997,7 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
+ 		                             descriptor.DstSelXYZW());
+ 	}
+ 	TextureBinding binding {id, nullptr, std::move(desc)};
++	binding.image_serial = image->serial;
+ 	if (reusable && !stencil_association && !image->info.HasStencil() && !image->is_block_copy) {
+ 		binding.lookup = &derived;
+ 	}
+@@ -1400,7 +1402,7 @@ void RenderExecutor::MergeTableSpans(TableBindingState& state, size_t sorted) {
+ void RenderExecutor::UnpinTableBindings(TableBindingState& state) {
+ 	auto& texture_cache = m_context.GetTextureCache();
+ 	for (auto& element: state.elements) {
+-		if (element.pinned) {
++		if (element.pinned.id) {
+ 			texture_cache.UnpinImage(element.pinned);
+ 			element.pinned = {};
+ 		}
+@@ -1474,7 +1476,7 @@ void RenderExecutor::PatchTableSlots(const ShaderRecompiler::IR::CompiledShaderI
+ 		} else if (!element->permanent && !element->backing_checkable) {
+ 			state.unchecked_backing.push_back(index);
+ 		}
+-		entry.pinned = element->texture.image_id;
++		entry.pinned = element->texture.TableImage();
+ 		texture_cache.PinImage(entry.pinned);
+ 		state.infos.emplace_back();
+ 		state.marks.push_back(0);
+@@ -1508,7 +1510,7 @@ void RenderExecutor::DropUnusedTableElements(TableBindingState& state, PreparedB
+ 	for (uint32_t element = 0; element < count; element++) {
+ 		auto& entry = state.elements[element];
+ 		if (state.element_slot_begin[element + 1] == state.element_slot_begin[element]) {
+-			if (entry.pinned) {
++			if (entry.pinned.id) {
+ 				texture_cache.UnpinImage(entry.pinned);
+ 			}
+ 			state.element_of_version[entry.resolution->version_slot] = UINT32_MAX;
+@@ -1583,7 +1585,7 @@ void RenderExecutor::FinishTableBindings(TableBindingState& state,
+ 		} else if (!resolution.permanent && !resolution.backing_checkable) {
+ 			state.unchecked_backing.push_back(index);
+ 		}
+-		element.pinned = resolution.texture.image_id;
++		element.pinned = resolution.texture.TableImage();
+ 		texture_cache.PinImage(element.pinned);
+ 	}
+ 	RebuildTableSpans(state);
+@@ -1677,7 +1679,7 @@ void RenderExecutor::RebindReusedTables(PreparedBindings& prepared) {
+         if (!binding.image_id) {
+             return false;
+         }
+-        const auto* image = texture_cache.m_slot_images.try_get(binding.image_id);
++        const auto* image = binding.TableImage().Get(texture_cache.m_slot_images);
+         return image == nullptr || (!image->registered && !image->info.data.Empty()) ||
+                image->binding.needs_rebind;
+ 	};
+@@ -1686,13 +1688,13 @@ void RenderExecutor::RebindReusedTables(PreparedBindings& prepared) {
+ 		const auto& texture = element.resolution->texture;
+ 		const auto& view    = element.resolution->view;
+ 		if (!texture.image_id) {
+-			return element.pinned == texture.image_id && texture.image_view == nullptr &&
++			return element.pinned == texture.TableImage() && texture.image_view == nullptr &&
+ 			       state.infos[index].imageView == nullptr &&
+ 			       texture.layout == state.infos[index].imageLayout;
+ 		}
+-		const auto* image = texture_cache.m_slot_images.try_get(texture.image_id);
++		const auto* image = texture.TableImage().Get(texture_cache.m_slot_images);
+ 		return image != nullptr && !image->binding.needs_rebind &&
+-		       texture.image_id == element.pinned && texture.image_view != nullptr &&
++		       texture.TableImage() == element.pinned && texture.image_view != nullptr &&
+ 		       texture.image_view == state.infos[index].imageView &&
+ 		       texture.layout == state.infos[index].imageLayout &&
+ 		       (image->info.data.Empty() ||
+@@ -1703,7 +1705,8 @@ void RenderExecutor::RebindReusedTables(PreparedBindings& prepared) {
+ 		       TableImageReady(*image, texture);
+ 	};
+ 	const auto bound_stamp = ++m_bound_image_stamp;
+-	for (const auto id: m_bound_images) {
++	for (const auto ref: m_bound_images) {
++		const auto id = ref.id;
+ 		if (!id) {
+ 			continue;
+ 		}
+@@ -1783,7 +1786,7 @@ void RenderExecutor::RebindReusedTables(PreparedBindings& prepared) {
+ 			auto& texture = element.resolution->texture;
+ 			auto& view    = element.resolution->view;
+ 			if (stale(texture)) {
+-				if (auto* old_image = texture_cache.m_slot_images.try_get(texture.image_id)) {
++				if (auto* old_image = texture.TableImage().Get(texture_cache.m_slot_images)) {
+ 					old_image->binding = {};
+ 				}
+ 				texture = ResolveTableTexture(program.info.images.at(element.root), element.source);
+@@ -1792,7 +1795,7 @@ void RenderExecutor::RebindReusedTables(PreparedBindings& prepared) {
+ 			BindImage(texture.image_id, false);
+ 			if (!texture.image_id) {
+ 				view.valid = false;
+-			} else if (auto* image = texture_cache.m_slot_images.try_get(texture.image_id);
++			} else if (auto* image = texture.TableImage().Get(texture_cache.m_slot_images);
+ 			    image != nullptr && TableViewCurrent(texture_cache, *image, texture, view)) {
+ 				image->tick_accessed_last = tick;
+ 				texture_cache.TouchImage(*image);
+@@ -1802,9 +1805,9 @@ void RenderExecutor::RebindReusedTables(PreparedBindings& prepared) {
+ 				view.state             = ImageLookupState::Of(texture.image_id, acquired);
+ 				view.valid             = TableViewKeepable(view.state, acquired);
+ 			}
+-			if (texture.image_id != element.pinned) {
++			if (texture.TableImage() != element.pinned) {
+ 				texture_cache.UnpinImage(element.pinned);
+-				element.pinned = texture.image_id;
++				element.pinned = texture.TableImage();
+ 				texture_cache.PinImage(element.pinned);
+ 			}
+ 			TableElementChanged(*element.resolution);
+@@ -1886,17 +1889,18 @@ void RenderExecutor::BindImage(ImageId id, bool storage) {
+ 	}
+ 	image.binding.is_bound = true;
+ 	image.binding.shader_write |= storage;
+-	m_bound_images.push_back(id);
++	m_bound_images.push_back({id, image.serial});
+ }
+ 
+-void RenderExecutor::BindRenderTarget(ImageId id) {
++TableImageRef RenderExecutor::BindRenderTarget(ImageId id) {
+ 	auto& image             = m_context.GetTextureCache().GetImage(id);
+ 	image.binding.is_target = true;
+ #if defined(ANYPS5_KYTY)
+ 	const auto frame                 = m_context.FlipNumber();
+ 	image.target_frames[frame & 3u] = frame + 1u;
+ #endif
+-	m_bound_images.push_back(id);
++	m_bound_images.push_back({id, image.serial});
++	return {id, image.serial};
+ }
+ 
+ void RenderExecutor::ResetBindings() {
+@@ -1910,10 +1914,10 @@ void RenderExecutor::ResetBindings() {
+ 	}
+ 	m_retired_table_elements.clear();
+ 	auto& texture_cache = m_context.GetTextureCache();
+-	for (const auto id: m_bound_images) {
+-		if (auto* image = texture_cache.m_slot_images.try_get(id); image != nullptr) {
++	for (const auto ref: m_bound_images) {
++		if (auto* image = ref.Get(texture_cache.m_slot_images); image != nullptr) {
+ 			if (image->is_block_copy && image->block_copy_pending_writeback) {
+-				texture_cache.WriteBackBlockCopy(id);
++				texture_cache.WriteBackBlockCopy(ref.id);
+ 			}
+ 			image->binding = {};
+ 		}
+@@ -2154,9 +2158,10 @@ void RenderExecutor::PrepareBindingsFromTemplate(const ShaderStageRuntime& runti
+ 	for (size_t i = 0; i < stage.images.size(); i++) {
+ 		const auto& source  = stage.images[i];
+ 		auto&       binding = prepared.images[i];
+-		binding.image_id    = source.image_id;
+-		binding.image_view  = source.image_view;
+-		binding.layout      = source.layout;
++		binding.image_id     = source.image_id;
++		binding.image_serial = source.image_serial;
++		binding.image_view   = source.image_view;
++		binding.layout       = source.layout;
+ 		if (!binding.mip_views.empty()) {
+ 			binding.mip_views.clear();
+ 		}
+@@ -2293,6 +2298,7 @@ void RenderExecutor::StoreDrawTemplate(uint64_t key, std::span<PreparedBindings*
+ 			const auto& binding = prepared->images[i];
+ 			auto&       copy    = stage.images[i];
+ 			copy.image_id       = binding.image_id;
++			copy.image_serial   = binding.image_serial;
+ 			copy.image_view     = binding.image_view;
+ 			const bool held = prepared->template_stage != nullptr && i < 64u &&
+ 			                  ((prepared->template_images >> i) & 1u) != 0;
+@@ -2309,7 +2315,7 @@ void RenderExecutor::StoreDrawTemplate(uint64_t key, std::span<PreparedBindings*
+ 			if (!binding.image_id) {
+ 				continue;
+ 			}
+-			const auto* image = texture_cache.m_slot_images.try_get(binding.image_id);
++			const auto* image = binding.TableImage().Get(texture_cache.m_slot_images);
+ 			if (image == nullptr || !image->registered || image->version == nullptr ||
+ 			    image->binding.needs_rebind || image->binding.is_target ||
+ 			    image->binding.force_general || image->binding.shader_write ||
+@@ -2661,7 +2667,7 @@ void RenderExecutor::RebindImages(PreparedBindings& prepared) {
+ 		if (!binding.image_id) {
+ 			return false;
+ 		}
+-		const auto* image = texture_cache.m_slot_images.try_get(binding.image_id);
++		const auto* image = binding.TableImage().Get(texture_cache.m_slot_images);
+ 		return image == nullptr || (!image->registered && !image->info.data.Empty()) ||
+ 		       image->binding.needs_rebind;
+ 	};
+@@ -2671,14 +2677,16 @@ void RenderExecutor::RebindImages(PreparedBindings& prepared) {
+ 	}
+ 	for (uint32_t i = 0; i < program.info.images.size(); i++) {
+ 		if (!images[i].image_id) continue;
+-		auto& old_image = texture_cache.m_slot_images[images[i].image_id];
+-		const bool block_copy_stale = old_image.is_block_copy &&
+-		    (!old_image.block_copy_source ||
+-		     !texture_cache.m_slot_images[old_image.block_copy_source].registered ||
+-		     texture_cache.m_slot_images[old_image.block_copy_source].binding.needs_rebind);
+-		if ((!old_image.registered && !old_image.is_block_copy) || block_copy_stale ||
+-		    old_image.binding.needs_rebind) {
+-			old_image.binding = {};
++		auto* old_image = images[i].TableImage().Get(texture_cache.m_slot_images);
++		const bool block_copy_stale = old_image != nullptr && old_image->is_block_copy &&
++		    (!old_image->block_copy_source ||
++		     !texture_cache.m_slot_images[old_image->block_copy_source].registered ||
++		     texture_cache.m_slot_images[old_image->block_copy_source].binding.needs_rebind);
++		if (old_image == nullptr || (!old_image->registered && !old_image->is_block_copy) || block_copy_stale ||
++		    old_image->binding.needs_rebind) {
++			if (old_image != nullptr) {
++				old_image->binding = {};
++			}
+ 			images[i] = ResolveTexture(program.info.images[i], snapshot.images[i]);
+ 			BindImage(images[i].image_id,
+ 			          images[i].desc.type == TextureCache::BindingType::Storage);
+@@ -2705,7 +2713,7 @@ void RenderExecutor::RebindImages(PreparedBindings& prepared) {
+ 		auto&      image   = texture_cache.GetImage(binding.image_id);
+ 		if (binding.lookup != nullptr && !binding.reused) {
+ 			auto& found           = binding.lookup->found;
+-			found.id              = binding.image_id;
++			found.image           = binding.TableImage();
+ 			found.desc            = binding.desc;
+ 			found.view            = binding.image_view;
+ 			found.image_set_epoch = texture_cache.ImageSetEpoch();
+@@ -2726,7 +2734,7 @@ void RenderExecutor::RebindImages(PreparedBindings& prepared) {
+ 		auto& texture = *prepared.table_images[k];
+ 		auto& view    = *prepared.table_views[k];
+ 		if (stale_tables[k] || stale(texture)) {
+-			if (auto* old_image = texture_cache.m_slot_images.try_get(texture.image_id)) {
++			if (auto* old_image = texture.TableImage().Get(texture_cache.m_slot_images)) {
+ 				old_image->binding = {};
+ 			}
+ 			texture = ResolveTableTexture(program.info.images.at(prepared.table_roots[k]),
+@@ -2739,7 +2747,7 @@ void RenderExecutor::RebindImages(PreparedBindings& prepared) {
+ 			view.valid = false;
+ 			continue;
+ 		}
+-		if (auto* image = texture_cache.m_slot_images.try_get(texture.image_id);
++		if (auto* image = texture.TableImage().Get(texture_cache.m_slot_images);
+ 		    image != nullptr && TableViewCurrent(texture_cache, *image, texture, view)) {
+ 			image->tick_accessed_last = tick;
+ 			texture_cache.TouchImage(*image);
+@@ -2802,7 +2810,7 @@ void RenderExecutor::PrepareGraphicsBindings(std::span<PreparedBindings* const>
+ 	auto& cache = m_context.GetTextureCache();
+ 	for (auto& target: colors) {
+ 		EXIT_IF(!target.image_id);
+-		const auto old_image = cache.m_slot_images.try_get(target.image_id);
++		const auto old_image = target.TableImage().Get(cache.m_slot_images);
+ 		if (old_image == nullptr || !old_image->registered ||
+ 		    old_image->binding.needs_rebind) {
+ 			if (old_image != nullptr) {
+@@ -2812,7 +2820,7 @@ void RenderExecutor::PrepareGraphicsBindings(std::span<PreparedBindings* const>
+ 			target.desc.view_info.base_level = target.guest_mip_level;
+ 			target.desc.view_info.base_layer = target.guest_array_layer;
+ 			target.image_id = cache.FindImage(target.desc);
+-			BindRenderTarget(target.image_id);
++			target.image_serial = BindRenderTarget(target.image_id).serial;
+ 		}
+ 	}
+ 	if (DrawBuffersEnabled()) {
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/pipeline/descriptors.h b/source/core/kyty/graphics/host_gpu/renderer/pipeline/descriptors.h
+index eeb407e580c3c7486898ce6264b70579db1cb52b..fc2d5e71505fdd886e0cb03084e55e70fef0525e 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/pipeline/descriptors.h
++++ b/source/core/kyty/graphics/host_gpu/renderer/pipeline/descriptors.h
+@@ -59,6 +59,9 @@ struct TextureBinding {
+ 	std::vector<vk::ImageView> mip_views;
+ 	TextureDescDerivation* lookup = nullptr;
+ 	bool                   reused = false;
++	uint64_t               image_serial = 0;
++
++	[[nodiscard]] TableImageRef TableImage() const { return {image_id, image_serial}; }
+ };
+ 
+ struct PreparedBindings {
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/render.h b/source/core/kyty/graphics/host_gpu/renderer/render.h
+index 420e2098ebc7b7569655720897b1e147bb785209..d819fb799b07d158d753d72327b81a471c5c6ea5 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/render.h
++++ b/source/core/kyty/graphics/host_gpu/renderer/render.h
+@@ -53,7 +53,7 @@ struct TextureDescDerivation {
+ 	uint64_t                size              = 0;
+ 	std::string unsupported;
+ 	struct Found {
+-		ImageId                 id;
++		TableImageRef           image;
+ 		TextureCache::ImageDesc desc;
+ 		vk::ImageView           view            = nullptr;
+ 		uint64_t                image_set_epoch = 0;
+@@ -472,7 +472,7 @@ private:
+ 			TableResolution*                      table      = nullptr;
+ 			ShaderRecompiler::IR::DescriptorValue source;
+ 			uint32_t                              root = 0;
+-			ImageId                               pinned;
++			TableImageRef                         pinned;
+ 			bool always            = false;
+ 			bool unchecked_backing = false;
+ 			GuestRange span_range;
+@@ -676,7 +676,7 @@ private:
+ 	[[nodiscard]] bool        ResolveColorTargets(CommandBuffer& buffer);
+ 	[[nodiscard]] bool        ConsumeMetadataColorOperation(CommandBuffer& buffer);
+ 	void                      BindImage(ImageId id, bool storage);
+-	void                      BindRenderTarget(ImageId id);
++	TableImageRef             BindRenderTarget(ImageId id);
+ 	void                      ResetBindings();
+ 	[[nodiscard]] bool        TryConsumeComputeMetaClear(const ShaderComputeInputInfo& input,
+ 	                                                     const CommandBuffer&          buffer);
+@@ -708,7 +708,7 @@ private:
+ 	DrawTargets*                          m_draw_targets = &m_targets;
+ 	PreparedBindings                     m_compute_bindings;
+ 	std::shared_ptr<RayTracingCheck>     m_rt_check;
+-	std::vector<ImageId>                  m_bound_images;
++	std::vector<TableImageRef>            m_bound_images;
+ 	std::vector<vk::DescriptorImageInfo>  m_descriptor_images;
+ 	std::vector<vk::WriteDescriptorSet>   m_descriptor_writes;
+ 	std::vector<vk::CopyDescriptorSet>    m_descriptor_copies;
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/renderDraw.cpp b/source/core/kyty/graphics/host_gpu/renderer/renderDraw.cpp
+index e76c9c2b3b235c406ec0c81fdb500d161056e803..0254053f4f892dd789d2903140d513678991494a 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/renderDraw.cpp
++++ b/source/core/kyty/graphics/host_gpu/renderer/renderDraw.cpp
+@@ -1087,9 +1087,10 @@ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderCo
+ 					    depth.image_id,
+ 					    {info.base_level, info.level_count, info.base_layer, info.layer_count},
+ 					    info.aspect);
+-					auto& copy         = cache.GetImage(copy_id);
+-					binding.image_id   = copy_id;
+-					binding.image_view = copy.FindView(info);
++					auto& copy           = cache.GetImage(copy_id);
++					binding.image_id     = copy_id;
++					binding.image_serial = copy.serial;
++					binding.image_view   = copy.FindView(info);
+ 					for (size_t i = 0; i < mip_infos.size(); i++) {
+ 						binding.mip_views[i] = copy.FindView(mip_infos[i]);
+ 					}
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/renderPssr.cpp b/source/core/kyty/graphics/host_gpu/renderer/renderPssr.cpp
+index 238990fdd4dbcf23951f0f54b82d846ea2338a57..2d5fbf51e18af56de035047d736e7fe363eaf336 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/renderPssr.cpp
++++ b/source/core/kyty/graphics/host_gpu/renderer/renderPssr.cpp
+@@ -258,9 +258,11 @@ void RenderExecutor::ProcessPssr(CommandBuffer& buffer, const Pssr::Request& req
+ 		}
+ 	}
+ 	const auto acquire = [&](TextureBinding& binding, const uint32_t* words, bool storage) {
+-		auto& previous = cache.GetImage(binding.image_id);
+-		if (!previous.registered || previous.binding.needs_rebind) {
+-			previous.binding = {};
++		auto* previous = binding.TableImage().Get(cache.m_slot_images);
++		if (previous == nullptr || !previous->registered || previous->binding.needs_rebind) {
++			if (previous != nullptr) {
++				previous->binding = {};
++			}
+ 			binding = resolve(words, storage);
+ 			BindImage(binding.image_id, storage);
+ 		}

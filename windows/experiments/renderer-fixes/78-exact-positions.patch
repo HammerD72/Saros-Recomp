@@ -1,0 +1,143 @@
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp b/source/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
+index 6b5ae5724c347de09f0f0540d2023e35a684cae4..f7e73da3c2895e8612e4c6a4e75fcb111d0ca4fa 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
++++ b/source/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
+@@ -717,6 +717,15 @@ bool RelaxedFloatOptEnabled() {
+ 	return enabled || Config::RelaxedShaderFloatEnabled();
+ }
+ 
++// KYTY_EXACT_POSITIONS=0: shaders that compute positions may be contracted like all others again.
++bool ExactPositionsEnabled() {
++	static const bool enabled = [] {
++		const char* value = std::getenv("KYTY_EXACT_POSITIONS");
++		return value == nullptr || std::strcmp(value, "0") != 0;
++	}();
++	return enabled;
++}
++
+ bool WaveSplitOptEnabled() {
+ 	static const bool enabled = [] {
+ 		const char* value = std::getenv("KYTY_WAVE_SPLIT");
+@@ -764,7 +773,8 @@ ShaderRecompiler::Spirv::Profile SpirvProfile(const GraphicContext& graphics) {
+ 	        .subgroup_ballot          = static_cast<bool>(graphics.subgroup_supported_operations &
+ 	                                                      vk::SubgroupFeatureFlagBits::eBallot),
+ 	        .subgroup_quad            = static_cast<bool>(graphics.subgroup_supported_operations &
+-	                                                      vk::SubgroupFeatureFlagBits::eQuad)};
++	                                                      vk::SubgroupFeatureFlagBits::eQuad),
++	        .exact_positions          = ExactPositionsEnabled()};
+ }
+ 
+ std::filesystem::path ShaderStorePath() {
+diff --git a/source/core/kyty/graphics/shader/recompiler/backend/spirv/SpirvEmitter.h b/source/core/kyty/graphics/shader/recompiler/backend/spirv/SpirvEmitter.h
+index f1f9d479542a3e503ad648104871369914125107..b43fc44da92f80d86391f9aa5df4eee43aad9dc4 100644
+--- a/source/core/kyty/graphics/shader/recompiler/backend/spirv/SpirvEmitter.h
++++ b/source/core/kyty/graphics/shader/recompiler/backend/spirv/SpirvEmitter.h
+@@ -37,6 +37,10 @@ struct Profile {
+ 	bool pixel_wqm_active_lanes   = false;
+ 	bool subgroup_ballot          = false;
+ 	bool subgroup_quad            = false;
++	// Vertex shaders round every multiplication and addition as the console does. Games draw the same thing twice, first its depth
++	// and then its colour where the depth is equal, with two different shaders. If the driver may contract their steps, each
++	// in its own way, the depths differ in the last bit, and the colour is thrown away: black leaves that flicker.
++	bool exact_positions          = false;
+ };
+ 
+ inline constexpr Profile DefaultProfile {};
+diff --git a/source/core/kyty/graphics/shader/recompiler/backend/spirv/spirvEmitterAlu.cpp b/source/core/kyty/graphics/shader/recompiler/backend/spirv/spirvEmitterAlu.cpp
+index 33df13e60856e8eba1bb2e21bfa63cb75e38ea00..9f0263e1e02e99e66ad796bb852b31766acdd370 100644
+--- a/source/core/kyty/graphics/shader/recompiler/backend/spirv/spirvEmitterAlu.cpp
++++ b/source/core/kyty/graphics/shader/recompiler/backend/spirv/spirvEmitterAlu.cpp
+@@ -119,7 +119,7 @@ uint32_t EmitF32BitsToF16RtzBits(EmitterState& state, uint32_t bits) {
+ 
+ uint32_t EmitFPFma32(EmitterState& state, uint32_t a, uint32_t b, uint32_t c) {
+ 	const auto result = EmitGlsl<GLSLstd450Fma, IR::Type::F32>(state, a, b, c);
+-	if (!state.profile.relaxed_float) {
++	if (!state.profile.relaxed_float || state.profile.exact_positions) {
+ 		state.builder.AddAnnotation(spv::OpDecorate, result, spv::DecorationNoContraction);
+ 	}
+ 	return result;
+@@ -127,11 +127,11 @@ uint32_t EmitFPFma32(EmitterState& state, uint32_t a, uint32_t b, uint32_t c) {
+ 
+ uint32_t EmitFPMad32(EmitterState& state, uint32_t a, uint32_t b, uint32_t c) {
+ 	const auto product = EmitFPMul32(state, a, b);
+-	if (!state.profile.relaxed_float) {
++	if (!state.profile.relaxed_float && !state.profile.exact_positions) {
+ 		state.builder.AddAnnotation(spv::OpDecorate, product, spv::DecorationNoContraction);
+ 	}
+ 	const auto sum = EmitFPAdd32(state, product, c);
+-	if (!state.profile.relaxed_float) {
++	if (!state.profile.relaxed_float && !state.profile.exact_positions) {
+ 		state.builder.AddAnnotation(spv::OpDecorate, sum, spv::DecorationNoContraction);
+ 	}
+ 	return sum;
+diff --git a/source/core/kyty/graphics/shader/recompiler/backend/spirv/spirvEmitterInternal.h b/source/core/kyty/graphics/shader/recompiler/backend/spirv/spirvEmitterInternal.h
+index 72c50c618257c079999f3d410f051844d7227eae..ef4993dfb902c5f89e14121d32851173a4a1b03b 100644
+--- a/source/core/kyty/graphics/shader/recompiler/backend/spirv/spirvEmitterInternal.h
++++ b/source/core/kyty/graphics/shader/recompiler/backend/spirv/spirvEmitterInternal.h
+@@ -110,6 +110,12 @@ struct EmitterState {
+ 	EmitterState(IR::Program& program_, ShaderStageInputInfo input_info_, const Profile& profile_)
+ 	    : builder(program_.stage == ShaderType::Mesh ? 0x00010400u : 0x00010300u),
+ 	      program(program_), input_info(input_info_), profile(profile_) {
++		// Mesh shaders stay out: Nanite draws its depth once, and rounding it exactly costs card time for nothing.
++		if (program.stage != ShaderType::Vertex && program.stage != ShaderType::Local &&
++		    program.stage != ShaderType::TessellationControl &&
++		    program.stage != ShaderType::TessellationEvaluation) {
++			profile.exact_positions = false;
++		}
+ 		if (ShaderWorkgroupInput(program.stage, input_info) != nullptr) {
+ 			lds_storage_class = spv::StorageClassWorkgroup;
+ 		}
+@@ -143,7 +149,7 @@ struct EmitterState {
+ 	Builder                                          builder;
+ 	IR::Program&                                     program;
+ 	ShaderStageInputInfo                             input_info;
+-	const Profile&                                      profile;
++	Profile                                             profile;
+ 	uint32_t                                        debug_source = 0;
+ 	uint32_t                                        void_type = 0;
+ 	uint32_t                                        bool_type = 0;
+@@ -350,6 +356,12 @@ uint32_t EmitNative(EmitterState& state, Args... args) {
+ 	              (opcode == spv::OpFMul || opcode == spv::OpFDiv || opcode == spv::OpExtInst)) {
+ 		state.builder.AddAnnotation(spv::OpDecorate, result, spv::DecorationNoContraction);
+ 	}
++	if constexpr (type == IR::Type::F32 &&
++	              (opcode == spv::OpFAdd || opcode == spv::OpFSub || opcode == spv::OpFMul)) {
++		if (state.profile.exact_positions) {
++			state.builder.AddAnnotation(spv::OpDecorate, result, spv::DecorationNoContraction);
++		}
++	}
+ 	return result;
+ }
+ 
+diff --git a/source/core/kyty/graphics/shader/recompiler/backend/spirv/spirvEmitterModule.cpp b/source/core/kyty/graphics/shader/recompiler/backend/spirv/spirvEmitterModule.cpp
+index c5becd27048dcee28a087ddad78337f08bdea68a..1a7be0ad1d8591b522112a1a09e4f82786739112 100644
+--- a/source/core/kyty/graphics/shader/recompiler/backend/spirv/spirvEmitterModule.cpp
++++ b/source/core/kyty/graphics/shader/recompiler/backend/spirv/spirvEmitterModule.cpp
+@@ -221,6 +221,14 @@ uint32_t PushConstantBlockType(EmitterState& state) {
+ }
+ 
+ uint32_t PerVertexType(EmitterState& state) {
++	if (state.profile.exact_positions && state.program.stage == ShaderType::Vertex) {
++		return state.builder.DecoratedType(
++		    spv::OpTypeStruct,
++		    {{spv::OpMemberDecorate, {0, spv::DecorationBuiltIn, spv::BuiltInPosition}},
++		     {spv::OpMemberDecorate, {0, spv::DecorationInvariant}},
++		     {spv::OpDecorate, {spv::DecorationBlock}}},
++		    TypeF32Vector(state, 4));
++	}
+ 	return state.builder.DecoratedType(
+ 	    spv::OpTypeStruct,
+ 	    {{spv::OpMemberDecorate, {0, spv::DecorationBuiltIn, spv::BuiltInPosition}},
+diff --git a/source/core/kyty/graphics/shader/recompiler/ir/Serialize.h b/source/core/kyty/graphics/shader/recompiler/ir/Serialize.h
+index 13c6054bf161472948d1ded92a05e8b17d367674..98b5a15d6cd2408737ad936c12de1d52a9a46acf 100644
+--- a/source/core/kyty/graphics/shader/recompiler/ir/Serialize.h
++++ b/source/core/kyty/graphics/shader/recompiler/ir/Serialize.h
+@@ -181,7 +181,7 @@ KYTY_IO_FIELDS(BdaReadWord, a, b)
+ KYTY_IO_FIELDS(BdaReadSpan, a, b, c, d, e)
+ KYTY_IO_FIELDS(BdaReadPlan, a, b)
+ KYTY_IO_FIELDS(CompiledShaderInfo, a, b, c, d, e, f, g, h, i, j, k)
+-KYTY_IO_FIELDS(Spirv::Profile, a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t)
++KYTY_IO_FIELDS(Spirv::Profile, a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t, u)
+ #if defined(ANYPS5_KYTY)
+ KYTY_IO_FIELDS(ShaderTessellationInputInfo, a, b, c, d, e, f, g, h, i, j)
+ #else

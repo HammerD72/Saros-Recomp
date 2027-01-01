@@ -1,0 +1,97 @@
+diff --git a/source/core/kyty/graphics/host_gpu/graphicContext.h b/source/core/kyty/graphics/host_gpu/graphicContext.h
+index ef418a18d4546a4d7c07c0f70e07f66fbf57efa4..c8cc7203d96d10e95c1ab5aa2935161e203e73d6 100644
+--- a/source/core/kyty/graphics/host_gpu/graphicContext.h
++++ b/source/core/kyty/graphics/host_gpu/graphicContext.h
+@@ -158,7 +158,12 @@ struct GraphicContext {
+ 	void               LogLostDevice(vk::Result result) const;
+ 	[[nodiscard]] bool CanReportMemoryUsage() const noexcept { return memory_budget_ext_enabled; }
+ 	[[nodiscard]] uint64_t GetDeviceMemoryUsage() const;
+-	[[nodiscard]] uint64_t GetTotalMemoryBudget() const;
++	// with_use: what is in use now counts as well, as it does in the driver's budget. For limits that are made anew while
++	// the use grows. It makes a difference only for graphics without memory of their own.
++	[[nodiscard]] uint64_t GetTotalMemoryBudget(bool with_use = false) const;
++	[[nodiscard]] bool     HasOwnMemory() const noexcept {
++		return physical_device_properties.deviceType == vk::PhysicalDeviceType::eDiscreteGpu;
++	}
+ 
+ 	struct HeapUsage {
+ 		uint64_t usage        = 0;
+diff --git a/source/core/kyty/graphics/host_gpu/memoryLimits.h b/source/core/kyty/graphics/host_gpu/memoryLimits.h
+index 6cc60e105eee26ecd320b1737f75256c3d20c600..0f6e0942fa3971bf29fd3b7493a528f3f0af054f 100644
+--- a/source/core/kyty/graphics/host_gpu/memoryLimits.h
++++ b/source/core/kyty/graphics/host_gpu/memoryLimits.h
+@@ -26,10 +26,14 @@ struct MemoryLimits {
+ }
+ 
+ // budget: what the driver lets the game use, less an eighth of it or 1 GiB (GraphicContext::GetTotalMemoryBudget).
+-[[nodiscard]] constexpr MemoryLimits LateLimits(uint64_t budget) noexcept {
++// least: for graphics without memory of their own, where the budget can be next to nothing. The old limits never went below it,
++// the critical one not below twice that.
++[[nodiscard]] constexpr MemoryLimits LateLimits(uint64_t budget, uint64_t least) noexcept {
+ 	constexpr uint64_t GiB     = 1024ull * 1024 * 1024;
+ 	const uint64_t     reserve = std::min(std::clamp(budget / 8, GiB, 2 * GiB), budget / 4);
+-	return {.idle = budget / 2, .pressure = budget - reserve, .critical = budget - reserve / 2};
++	return {.idle     = budget / 2,
++	        .pressure = std::max(budget - reserve, least),
++	        .critical = std::max(budget - reserve / 2, 2 * least)};
+ }
+ 
+ }
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.cpp b/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.cpp
+index dbd16fe6938b2394363464415a0e57798bb9ec5f..bc2d6ffa108b7efeeb5fd09d19a6ce2f93bbc4b4 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.cpp
++++ b/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.cpp
+@@ -865,7 +865,7 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
+ 
+ // Called in every round: the driver's budget changes with what else uses the card.
+ void BufferCache::ApplyLateMemoryLimits() {
+-	const auto limits    = LateLimits(m_graphics.GetTotalMemoryBudget());
++	const auto limits    = LateLimits(m_graphics.GetTotalMemoryBudget(true), m_graphics.HasOwnMemory() ? 0 : 1024 * MiB);
+ 	m_trigger_gc_memory  = limits.pressure;
+ 	m_critical_gc_memory = limits.critical;
+ }
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp b/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp
+index e0a8d7e1074c9a7ba9bbbc8ec4c112ad9d6bba25..94a408d0a92c3dd75aaff0130380e2777255468d 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp
++++ b/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp
+@@ -240,7 +240,7 @@ TextureCache::TextureCache(GraphicContext& graphics, CommandScheduler& scheduler
+ 		std::fprintf(stderr,
+ 		             "[kyty-memory] late limits: of a budget of %" PRIu64 " MiB, memory counts as short from %" PRIu64
+ 		             " MiB in use and as very short from %" PRIu64 " MiB\n",
+-		             m_graphics.GetTotalMemoryBudget() >> 20, m_pressure_gc_memory >> 20, m_critical_gc_memory >> 20);
++		             m_graphics.GetTotalMemoryBudget(true) >> 20, m_pressure_gc_memory >> 20, m_critical_gc_memory >> 20);
+ 	}
+ 	if (const char* value = std::getenv("KYTY_TEXTURE_GC_AGE"); value != nullptr && *value != '\0') {
+ 		m_gc_base_age = std::max<uint64_t>(1, std::strtoull(value, nullptr, 10));
+@@ -263,7 +263,7 @@ TextureCache::TextureCache(GraphicContext& graphics, CommandScheduler& scheduler
+ 
+ // Called in every round: the driver's budget changes with what else uses the card.
+ void TextureCache::ApplyLateMemoryLimits() {
+-	const auto limits    = LateLimits(m_graphics.GetTotalMemoryBudget());
++	const auto limits    = LateLimits(m_graphics.GetTotalMemoryBudget(true), m_graphics.HasOwnMemory() ? 0 : 1536ull * 1024 * 1024);
+ 	m_pressure_gc_memory = limits.pressure;
+ 	m_critical_gc_memory = limits.critical;
+ 	if (!m_trigger_gc_set) {
+diff --git a/source/core/kyty/graphics/host_gpu/vma.cpp b/source/core/kyty/graphics/host_gpu/vma.cpp
+index d997bd19e17ba5f2124865f917b09918430893fe..9b2434fdf8a3c78a77bf37a1137abbeca815432f 100644
+--- a/source/core/kyty/graphics/host_gpu/vma.cpp
++++ b/source/core/kyty/graphics/host_gpu/vma.cpp
+@@ -295,7 +295,7 @@ uint32_t GraphicContext::GetHeapUsage(std::span<HeapUsage, VK_MAX_MEMORY_HEAPS>
+ 	return count;
+ }
+ 
+-uint64_t GraphicContext::GetTotalMemoryBudget() const {
++uint64_t GraphicContext::GetTotalMemoryBudget(bool with_use) const {
+ 	if (allocator == nullptr) {
+ 		return 0;
+ 	}
+@@ -322,7 +322,8 @@ uint64_t GraphicContext::GetTotalMemoryBudget() const {
+ 		return budget - std::min<uint64_t>(budget / 8, 1024ull * 1024 * 1024);
+ 	}
+ 	constexpr uint64_t system_reserve = 8ull * 1024 * 1024 * 1024;
+-	const auto         available      = budget > usage ? budget - usage : uint64_t {0};
++	const auto         taken          = with_use ? uint64_t {0} : usage;
++	const auto         available      = budget > taken ? budget - taken : uint64_t {0};
+ 	return std::max(local, available > system_reserve ? available - system_reserve : uint64_t {0});
+ }
+ 

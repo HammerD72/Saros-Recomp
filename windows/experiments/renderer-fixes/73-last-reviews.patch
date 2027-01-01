@@ -1,0 +1,230 @@
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp b/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp
+index a084b4400bc6cb43c501d953a006d2e9370fe15a..3a18070413e3bd27fdaa29bb7fb7b6c0bc654ea6 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp
++++ b/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp
+@@ -775,9 +775,14 @@ ImageId TextureCache::CopyDepthForFeedback(ImageId depth_id, const ImageSubresou
+ 	return entry->second;
+ }
+ 
++// A newer picture has taken its place, and nothing else has written that memory since.
++static bool ReplacedByPicture(const Image& image) {
++	return image.replaced && !image.IsDefinitelyCpuDirty() && !image.IsBufferModified();
++}
++
+ void TextureCache::FreeImage(ImageId id) {
+ 	auto& image = m_slot_images[id];
+-	if (image.IsGpuModified()) {
++	if (image.IsGpuModified() || ReplacedByPicture(image)) {
+ 		NoteDiscardedTarget(id, image);
+ 		for (const auto association: image.stencil_ids) {
+ 			NoteDiscardedTarget(association, m_slot_images[association]);
+@@ -2134,7 +2139,7 @@ void TextureCache::InitializeImage(ImageId id, RefreshSite site, const MetadataC
+ 	}
+ 	const bool upload = image.IsBufferModified() || image.IsCpuDirty();
+ 	if (upload && !image.IsBufferModified() && image.write_count == 0 && IsTargetImage(image) &&
+-	    WasDiscardedTarget(image)) {
++	    WasDiscardedTarget(image) && !FindWrittenBack(image.info.data)) {
+ 		image.RefreshComplete();
+ 		return;
+ 	}
+@@ -2178,6 +2183,7 @@ void TextureCache::InitializeImage(ImageId id, RefreshSite site, const MetadataC
+ 		}();
+ 		if (!keep_gpu_mark) {
+ 			image.ClearGpuModified();
++			image.drawn_tick = 0;
+ 		}
+ 		if (site == RefreshSite::ImageHeap && (SmartRefreshRules() & 8u) != 0u) {
+ 			image.buffer_mod_passed_over = true;
+@@ -2357,7 +2363,10 @@ void TextureCache::InitializeImage(ImageId id, RefreshSite site, const MetadataC
+ 		}
+ 		image.ClearBufferModified();
+ 		// It holds what memory holds, until the GPU writes it again.
++		image.lost_mark = image.lost_mark || image.IsGpuModified();
++		image.replaced  = false;
+ 		image.ClearGpuModified();
++		image.drawn_tick = 0;
+ 		image.overwritten.reset();
+ 	}
+ 	image.RefreshComplete();
+@@ -3336,7 +3345,7 @@ static bool SameParkedLayout(const ImageInfo& parked, const ImageInfo& wanted) {
+ 
+ void TextureCache::ParkImage(ImageId id) {
+ 	auto& image = m_slot_images[id];
+-	if (image.IsGpuModified()) {
++	if (image.IsGpuModified() || ReplacedByPicture(image)) {
+ 		NoteDiscardedTarget(id, image);
+ 	}
+ 	image.ClearGpuModified();
+@@ -3374,6 +3383,9 @@ ImageId TextureCache::UnparkImage(const ImageInfo& info) {
+ 		m_parked_images.erase(it);
+ 		image.info    = info;
+ 		image.binding = {};
++		// Other pictures may have come to this address meanwhile, and records of stored ones.
++		image.shares_address  = true;
++		image.may_be_recorded = true;
+ 		RegisterImage(id);
+ 		StencilPlanesChanged(image);
+ 		WriteBackStencilCopies(id);
+@@ -4068,6 +4080,7 @@ void TextureCache::UpdateImage(ImageId id, RefreshSite site) {
+ ImageId TextureCache::FindImageFromRange(uint64_t address, uint64_t size, bool ensure_valid) {
+ 	std::scoped_lock lock {m_lock};
+ 	Common::SmallVector<ImageId, 4> matches;
++	bool                            shared = false;
+ 	ForEachImageWithAddress(address, [&](ImageId id, Image& image) {
+ 		const auto* owner = &image;
+ 		if (ensure_valid && owner->depth_id) {
+@@ -4077,12 +4090,15 @@ ImageId TextureCache::FindImageFromRange(uint64_t address, uint64_t size, bool e
+ 			}
+ 		}
+ 		if (ensure_valid && !owner->SafeToDownload()) {
++			shared = shared || (owner->lost_mark && !owner->IsCpuDirty() && !owner->IsBufferModified());
+ 			return;
+ 		}
+ 		matches.push_back(id);
+ 	});
+ 	ImageId selected {};
+-	if (matches.size() == 1) {
++	// Pictures of different sizes take turns in this memory. A shader may have used it as a buffer since without telling them
++	// (NoteRawTableWrite), so only a read of exactly its size is meant for the last one.
++	if (matches.size() == 1 && !shared) {
+ 		selected = matches.front();
+ 	} else {
+ 		for (const auto id: matches) {
+@@ -4387,6 +4403,8 @@ void TextureCache::CommitGpuWrite(Image& image, bool takes_memory) {
+ 				return;
+ 			}
+ 			if (takes_memory && other.info.data.End() <= image.info.data.End()) {
++				other.lost_mark = other.lost_mark || other.IsGpuModified();
++				other.replaced  = other.replaced || other.IsGpuModified();
+ 				other.ClearGpuModified();
+ 				other.buffer_mod_prefix_gpu = false;
+ 				DisarmLazyReadback(other);
+@@ -4399,12 +4417,15 @@ void TextureCache::CommitGpuWrite(Image& image, bool takes_memory) {
+ 	image.ClearBufferModified();
+ 	image.RefreshComplete();
+ 	image.MarkGpuModified();
++	image.lost_mark = false;
++	image.replaced  = false;
+ 	if (takes_memory) {
+ 		image.drawn_tick = m_scheduler.CurrentTick();
+ 	}
+ 	image.overwritten.reset();
+-	if (image.may_be_recorded) {
+-		// From here on guest memory has an older picture.
++	if (takes_memory && image.may_be_recorded) {
++		// From here on guest memory has an older picture. A mere look of the texture table says nothing about that: what it
++		// describes may be long gone, and the records of pictures stored there since would go with it.
+ 		image.may_be_recorded = false;
+ 		ForgetWrittenBack(image.info.data.address, image.info.data.size, false);
+ 	}
+@@ -5053,7 +5074,9 @@ bool TextureCache::DownloadImageMemory(ImageId id) {
+ 	m_scheduler.Current().Handle().pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
+ 	                                               vk::PipelineStageFlagBits::eHost, {}, 0, nullptr,
+ 	                                               1, &barrier, 0, nullptr);
+-	auto pending = std::make_shared<PendingWriteBack>(WriteBack {range, m_scheduler.CurrentTick(), image.drawn_tick});
++	// The tick of a draw stands for the whole picture only when there is one layer and one level.
++	const auto drawn   = image.info.TransferLayers() == 1 && image.info.GuestLevels() == 1 ? image.drawn_tick : 0;
++	auto       pending = std::make_shared<PendingWriteBack>(WriteBack {range, m_scheduler.CurrentTick(), drawn});
+ 	if (image.overwritten) {
+ 		image.overwritten->ForEachInRange(range.address, range.size, [&](uint64_t begin, uint64_t end) {
+ 			(void)pending->newer.Add(begin, end - begin);
+@@ -5612,7 +5635,10 @@ void TextureCache::InvalidateLateBytes(uint64_t address, uint64_t size) {
+ }
+ 
+ bool TextureCache::InvalidateLocked(uint64_t address, uint64_t size, bool spare_drawn, bool buffer_knows) {
+-	const auto drawn = [](const Image& image) { return image.IsGpuModified() || image.HasOwnTexels(); };
++	// A look of the texture table marks an image as well (CommitGpuWrite), but nothing of its own is in it then.
++	const auto drawn = [](const Image& image) {
++		return image.drawn_tick != 0 && (image.IsGpuModified() || image.HasOwnTexels());
++	};
+ 	const auto page_begin = Common::AlignDown(address, TRACKER_PAGE_SIZE);
+ 	const auto page_end   = Common::AlignUp(address + size, TRACKER_PAGE_SIZE);
+ 	Common::SmallVector<ImageId, 8> image_ids;
+@@ -5628,6 +5654,10 @@ bool TextureCache::InvalidateLocked(uint64_t address, uint64_t size, bool spare_
+ 			}
+ 		}
+ 		if (owner.Overlaps(address, size)) {
++			if (buffer_knows && owner.IsBufferModified() && owner.buffer_mod_prefix == 0) {
++				// All of it counts as changed by a buffer already. If it is loaded again, that buffer has the new bytes.
++				continue;
++			}
+ 			if (buffer_knows && owner.buffer_mod_prefix != 0 && owner.HasOwnTexels()) {
+ 				// Only the start of this picture is to be loaded, and that takes the new bytes with it. The mark may grow, but
+ 				// not over a gap: what lies there is older than the picture.
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.h b/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.h
+index 48c174808a188033e5afe70c95187c3847282b63..ebc689a1ddb98ba5bf222b9d702ca65911509f61 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.h
++++ b/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.h
+@@ -278,7 +278,7 @@ private:
+ 	struct WriteBack {
+ 		GuestRange range;
+ 		uint64_t   tick;
+-		uint64_t   drawn;          // when the GPU last wrote the picture
++		uint64_t   drawn;          // when the GPU last wrote all of the picture, 0 if that is not known
+ 		bool       loaded = false; // an image has been loaded by this record
+ 		bool       operator==(const WriteBack&) const = default;
+ 	};
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/image/image.h b/source/core/kyty/graphics/host_gpu/renderer/image/image.h
+index 18ec06988dbfaa57f08707668a21c02dfab114ca..ec38f032861165b4e3ae0c09d21dcb661c463847 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/image/image.h
++++ b/source/core/kyty/graphics/host_gpu/renderer/image/image.h
+@@ -362,7 +362,7 @@ public:
+ 	bool             partial_candidate = false;
+ 	ImageId          depth_id {};
+ 	uint64_t         write_count        = 0;
+-	uint64_t         drawn_tick         = 0; // of the last submission that wrote the picture (TextureCache::CommitGpuWrite)
++	uint64_t         drawn_tick         = 0; // of the last submission that wrote the picture (TextureCache::CommitGpuWrite), 0: loaded
+ 	bool             may_be_recorded    = true; // guest memory may count as holding this picture (TextureCache::m_written_back)
+ 	uint64_t         candidate_clear_key = 0;
+ 	// For looks of the table of all textures that leave the metadata alone (TextureCache::MaterializeColorClear): the clear codes
+@@ -371,6 +371,8 @@ public:
+ 	uint32_t         left_clears         = 0;
+ 	uint64_t         left_clears_writes  = 0;
+ 	bool             shares_address      = true; // another image at this address may count as the card's too (CommitGpuWrite)
++	bool             lost_mark           = false; // it was the card's until a newer picture came or it was loaded from memory
++	bool             replaced            = false; // it was the card's until a newer picture came, and nothing was loaded since
+ 	bool             is_depth_copy      = false;
+ 	ImageId          depth_copy_source {};
+ 	uint64_t         depth_copy_writes  = UINT64_MAX;
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/nativeXpr.inc b/source/core/kyty/graphics/host_gpu/renderer/nativeXpr.inc
+index 266e165094a14a0b27f1d5fce454492716c86ceb..0314f81d78499afcfb8f3acbf707b275ad61d5d5 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/nativeXpr.inc
++++ b/source/core/kyty/graphics/host_gpu/renderer/nativeXpr.inc
+@@ -1356,8 +1356,9 @@ bool RenderExecutor::NativeXprEmitTargets(const NativeXprDrawState& draw_state,
+ 	auto& textures = m_context.GetTextureCache();
+ 	for (const auto& target: draw_state.targets) {
+ 		auto* image = textures.m_slot_images.try_get(target.id);
++		// drawn_tick 0: only a look of the texture table has marked it. The ordinary way notes this draw once.
+ 		if (image == nullptr || image->serial != target.serial || !image->registered || image->binding.needs_rebind ||
+-		    !image->SafeToDownload())
++		    !image->SafeToDownload() || image->drawn_tick == 0)
+ 			return false;
+ 		if (target.metadata != 0 && target.requested.IsDepth() && textures.IsMetaCleared(target.metadata, target.slice))
+ 			return false;
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/renderCompute.cpp b/source/core/kyty/graphics/host_gpu/renderer/renderCompute.cpp
+index d72ae17f3730c1394ac9b48f9fae54adc51b9c35..174213de10411656b95242ef24a714cda85b8f4e 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/renderCompute.cpp
++++ b/source/core/kyty/graphics/host_gpu/renderer/renderCompute.cpp
+@@ -526,6 +526,8 @@ static bool PrepareNativeRayTracing(RenderContext& context, const CommandRecorde
+ // The first pass of a light bake: "walk" prepares the pass like any other but does not run it. That shows what the host
+ // does not know of the scene yet, and the next one has it (see RayTracing::BeginsBake). The graphics card is waited for
+ // in between, which nobody sees: the game keeps the screen black while it bakes.
++// It also waits once after a menu, a film or the loading of a level, 22 to 55 ms before the picture goes on. The size of the pass
++// cannot tell a bake from play: it always has 250 groups.
+ constexpr uint32_t WalkOnly = 3;
+ 
+ template <class Walk>
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/tableXpr.inc b/source/core/kyty/graphics/host_gpu/renderer/tableXpr.inc
+index 4df9f2e295c3945547795f6eee533c8245f6814d..85a79d6380d192a33fe3008f1d72eca92c205dfc 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/tableXpr.inc
++++ b/source/core/kyty/graphics/host_gpu/renderer/tableXpr.inc
+@@ -1832,7 +1832,8 @@ bool RenderExecutor::TableTransit(const TableImageSet& set, CommandRecorder vk_b
+ 		    (is_target && (target->layout != dep.layout || (target->access | dep.target_read) != dep.access)))
+ 			return false;
+ 		if (is_target) continue;
+-		if ((dep.storage && !image->SafeToDownload()) || TableRefreshPending(*image, dep.desc)) return false;
++		// drawn_tick 0: only a look of the texture table has marked it. The ordinary way notes this write once.
++		if ((dep.storage && (!image->SafeToDownload() || image->drawn_tick == 0)) || TableRefreshPending(*image, dep.desc)) return false;
+ 		if (dep.desc.info.metadata.kind == ImageMetadataKind::Dcc) {
+ 			if (image->info.IsVolume()) return false;
+ 			if (!textures.ColorClearSettled(dep.desc, dep.clear_memo)) return false;

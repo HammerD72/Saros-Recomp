@@ -1,0 +1,15 @@
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/pipeline/imageHeap.cpp b/source/core/kyty/graphics/host_gpu/renderer/pipeline/imageHeap.cpp
+index a06a78e8d9f697fcb73aa996e06ad89279078551..01509855128c6f5478f247d216b7b7cdd61b6170 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/pipeline/imageHeap.cpp
++++ b/source/core/kyty/graphics/host_gpu/renderer/pipeline/imageHeap.cpp
+@@ -1025,6 +1025,10 @@ void ImageHeap::Commit(CommandBuffer& buffer, vk::PipelineBindPoint bind_point,
+ 		    image->heap_refs.load(std::memory_order_relaxed) == 0u) {
+ 			return true;
+ 		}
++		if (!image->registered) {
++			// It has left the cache, but the heap still has a view of it.
++			image->kept_tick = m_context.GetCommandScheduler().CurrentTick();
++		}
+ 		if (image->binding.is_target || image->binding.shader_write ||
+ 		    image->binding.force_general) {
+ 			return false;

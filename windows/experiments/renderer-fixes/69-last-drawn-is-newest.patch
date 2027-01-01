@@ -1,0 +1,104 @@
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp b/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp
+index b2b30d32aad3b41ccaeeb6340a5358e6ba9269cf..d487c855d4aaa461616e28ba4b940f00a4c32830 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp
++++ b/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp
+@@ -2972,7 +2972,7 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
+ 						image.left_clears_writes = image.write_count;
+ 					}
+ 				}
+-				CommitGpuWrite(image);
++				CommitGpuWrite(image, !desc.candidate);
+ 				return;
+ 			}
+ 		}
+@@ -4365,10 +4365,29 @@ void TextureCache::MarkGpuWritten(ImageId id) {
+ 	}
+ }
+ 
+-void TextureCache::CommitGpuWrite(Image& image) {
++void TextureCache::CommitGpuWrite(Image& image, bool takes_memory) {
+ 	if (!image.depth_id && image.backing.image == nullptr) {
+ 		EXIT("TextureCache: GPU writes require a native image or stencil association\n");
+ 	}
++	if (!image.IsGpuModified() || image.shares_address) {
++		// Another image of this memory (an old description with another width) has an older picture from here on. It must not
++		// be stored or go into a buffer any more. A larger one still has parts of its own. Where both keep the mark, the next
++		// write looks here again.
++		image.shares_address = false;
++		ForEachImageWithAddress(image.info.data.address, [&](ImageId, Image& other) {
++			if (&other == &image || other.depth_id) {
++				return;
++			}
++			if (takes_memory && other.info.data.End() <= image.info.data.End()) {
++				other.ClearGpuModified();
++				other.buffer_mod_prefix_gpu = false;
++				DisarmLazyReadback(other);
++			} else {
++				other.shares_address = true;
++				image.shares_address = image.shares_address || !takes_memory;
++			}
++		});
++	}
+ 	image.ClearBufferModified();
+ 	image.RefreshComplete();
+ 	image.MarkGpuModified();
+@@ -4503,7 +4522,7 @@ bool TextureCache::TryClearZeroVolumeSlice(CommandBuffer& command, Image& image,
+ 	image.Transit(vk::ImageLayout::eTransferDstOptimal, vk::AccessFlagBits2::eTransferWrite, {}, native);
+ 	native.copyBufferToImage(m_zero_volume_slice->Handle(), image.backing.image,
+ 	                         vk::ImageLayout::eTransferDstOptimal, 1, &region);
+-	CommitGpuWrite(image);
++	CommitGpuWrite(image, !clear->desc.candidate);
+ 	if (extent.depth >= 128 && (z == 0 || z + 1 == extent.depth)) {
+ 		static const bool trace = [] {
+ 			const char* setting = std::getenv("KYTY_IMAGE_STAGING_TIMING");
+@@ -4564,13 +4583,14 @@ void TextureCache::ClearImage(CommandBuffer& command, ImageId id, vk::Format for
+ 	}
+ 	command.EndRendering();
+ 	if (TryClearZeroVolumeSlice(command, image, format, pending)) return;
++	const bool takes_memory = pending == nullptr || !pending->desc.candidate;
+ 	if (format != image.backing.format || (image.info.IsVolume() && !full_image)) {
+ 		EXIT_NOT_IMPLEMENTED(range.aspectMask != vk::ImageAspectFlagBits::eColor ||
+ 		                     range.levelCount != 1);
+ 		BeginColorRendering(image, format, range.baseMipLevel, range.baseArrayLayer,
+ 		                    range.layerCount, &clear, command.Handle());
+ 		command.Handle().endRendering();
+-		CommitGpuWrite(image);
++		CommitGpuWrite(image, takes_memory);
+ 		return;
+ 	}
+ 	image.Transit(vk::ImageLayout::eTransferDstOptimal, vk::AccessFlagBits2::eTransferWrite, {},
+@@ -4588,7 +4608,7 @@ void TextureCache::ClearImage(CommandBuffer& command, ImageId id, vk::Format for
+ 		                                        vk::ImageLayout::eTransferDstOptimal,
+ 		                                        &clear.depthStencil, 1, &native_range);
+ 	}
+-	CommitGpuWrite(image);
++	CommitGpuWrite(image, takes_memory);
+ }
+ 
+ vk::Rect2D TextureCache::BeginColorRendering(Image& image, vk::Format format, uint32_t level,
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.h b/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.h
+index 39c9bad0dad0ab06f40d2c94efd5fb5611e1ebae..aac20454c64c278a391379d24192e8f314d218c2 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.h
++++ b/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.h
+@@ -489,7 +489,8 @@ private:
+ 	// Into the buffer over the image's memory, but not over what was written there after the image.
+ 	void DownloadImageIntoBuffer(Image& image, Buffer& buffer, uint64_t size, uint32_t levels);
+ 	void DownloadDepth(Image& image, Buffer& destination, uint64_t destination_offset);
+-	void CommitGpuWrite(Image& image);
++	// takes_memory = false: a clear for a look of the table. The entry can be an old one, and the look may have written nothing.
++	void CommitGpuWrite(Image& image, bool takes_memory = true);
+ 	bool TryClearZeroVolumeSlice(CommandBuffer& command, Image& image, vk::Format format,
+ 	                             const MetadataClear* clear);
+ 	void ClearImage(CommandBuffer& command, ImageId id, vk::Format format,
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/image/image.h b/source/core/kyty/graphics/host_gpu/renderer/image/image.h
+index 95d26c07a20ce7d55896e1e9ae444d3a00c3a781..3cab719ee0a0f8cc3abe17f1c7d52f64013c2d65 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/image/image.h
++++ b/source/core/kyty/graphics/host_gpu/renderer/image/image.h
+@@ -369,6 +369,7 @@ public:
+ 	// since.
+ 	uint32_t         left_clears         = 0;
+ 	uint64_t         left_clears_writes  = 0;
++	bool             shares_address      = true; // another image at this address may count as the card's too (CommitGpuWrite)
+ 	bool             is_depth_copy      = false;
+ 	ImageId          depth_copy_source {};
+ 	uint64_t         depth_copy_writes  = UINT64_MAX;

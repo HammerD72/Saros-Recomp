@@ -1,0 +1,157 @@
+diff --git a/source/core/kyty/common/threads.cpp b/source/core/kyty/common/threads.cpp
+index 4d914c213572b5e4aed11c17872eecd1886acb61..26012ef2b540f913e3ad0fd18206225115a4573b 100644
+--- a/source/core/kyty/common/threads.cpp
++++ b/source/core/kyty/common/threads.cpp
+@@ -166,6 +166,15 @@ bool Thread::HasReservedCore() {
+ #endif
+ }
+ 
++uint32_t Thread::SharedProcessors() {
++#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
++	if (const auto unreserved = g_unreserved_processors.load(std::memory_order_acquire); unreserved != 0) {
++		return static_cast<uint32_t>(std::popcount(unreserved));
++	}
++#endif
++	return std::thread::hardware_concurrency();
++}
++
+ void Thread::ReserveCores(std::span<const int> logical_cpus) {
+ #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+ 	ULONG length = 0;
+diff --git a/source/core/kyty/common/threads.h b/source/core/kyty/common/threads.h
+index 6b3ebc74f952c9ce6db9207afe42fa127ec90004..ea373ddc9e10e5ee6265f566d983f5a034d31a54 100644
+--- a/source/core/kyty/common/threads.h
++++ b/source/core/kyty/common/threads.h
+@@ -29,6 +29,8 @@ void PinCurrent(int logical_cpu);
+ 
+ void ReserveCores(std::span<const int> logical_cpus);
+ bool HasReservedCore();
++// How many logical processors are left for the threads without a core of their own.
++uint32_t SharedProcessors();
+ 
+ #if defined(ANYPS5_KYTY) && KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
+ void KeepCurrentOnLargestCache();
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp b/source/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
+index 8bfefb996074e71b0641db9e47ec40897e2dae15..6b5ae5724c347de09f0f0540d2023e35a684cae4 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
++++ b/source/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
+@@ -1989,6 +1989,17 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
+ #endif
+ }
+ 
++#if defined(ANYPS5_KYTY)
++// KYTY_DRAW_PIPELINE_THREADS: how many threads build the pipelines of draws and nothing else. They share the processors that
++// no thread of the renderer keeps for itself with the game.
++static uint32_t DrawPipelineThreads() {
++	if (const char* value = std::getenv("KYTY_DRAW_PIPELINE_THREADS"); value != nullptr) {
++		return std::clamp<uint32_t>(static_cast<uint32_t>(std::strtoul(value, nullptr, 10)), 0u, 16u);
++	}
++	return std::clamp(Common::Thread::SharedProcessors() / 2u, 4u, 10u) - 2u;
++}
++#endif
++
+ PipelineCache::PipelineCache(GraphicContext&                         graphics,
+                              ShaderRecompiler::IR::ImageHeapSource* image_heap,
+                              const std::filesystem::path&           shader_store)
+@@ -2053,8 +2064,15 @@ PipelineCache::PipelineCache(GraphicContext&                         graphics,
+ 		}
+ #endif
+ 		for (uint32_t i = 0; i < AsyncThreads; i++) {
+-			m_async_threads.emplace_back([this] { AsyncPipelineWorker(); });
++			m_async_threads.emplace_back([this] { AsyncPipelineWorker(false); });
++		}
++#if defined(ANYPS5_KYTY)
++		// Compute shaders go first in the queue of those threads and take up to seconds each. Until a new pipeline of a draw
++		// had its turn behind them, what is drawn with it was missing from the picture.
++		for (uint32_t i = 0; i < DrawPipelineThreads(); i++) {
++			m_async_threads.emplace_back([this] { AsyncPipelineWorker(true); });
+ 		}
++#endif
+ 	}
+ 	m_async_handoff = !m_async_threads.empty() || m_manifest_warm || m_helpers != nullptr;
+ 	StartPrecompile();
+@@ -3465,7 +3483,7 @@ void PipelineCache::QueueAsyncPipeline(const AsyncPipelineJob& job) {
+ 			m_async_jobs.push_back(job);
+ 		}
+ 	}
+-	m_async_available.notify_one();
++	m_async_available.notify_all();
+ }
+ 
+ template <typename Matches>
+@@ -3502,7 +3520,7 @@ void PipelineCache::QueueSiblingPipeline(const GraphicsPipelineKey&
+ 	}
+ 	ClaimPipeline(job.key);
+ 	m_async_sibling_jobs.push_back(job);
+-	m_async_available.notify_one();
++	m_async_available.notify_all();
+ }
+ 
+ void PipelineCache::StopAsyncPipelines() {
+@@ -3516,21 +3534,28 @@ void PipelineCache::StopAsyncPipelines() {
+ 	m_async_threads.clear();
+ }
+ 
+-void PipelineCache::AsyncPipelineWorker() {
++void PipelineCache::AsyncPipelineWorker(bool draws_only) {
+ 	KYTY_PROFILER_THREAD("Thread_PipelineAsync");
++	const auto takes = [&](const AsyncPipelineJob& job) { return !draws_only || !job.compute; };
++	// The second variants of pipelines are for the threads that take everything: no draw has asked for them yet.
++	const auto next = [&]() -> std::deque<AsyncPipelineJob>* {
++		if (std::ranges::any_of(m_async_jobs, takes)) {
++			return &m_async_jobs;
++		}
++		return !draws_only && !m_async_sibling_jobs.empty() ? &m_async_sibling_jobs : nullptr;
++	};
+ 	for (;;) {
+ 		AsyncPipelineJob job;
+ 		{
+ 			std::unique_lock lock(m_async_mutex);
+-			m_async_available.wait(lock, [&] {
+-				return m_async_stopping || !m_async_jobs.empty() || !m_async_sibling_jobs.empty();
+-			});
++			m_async_available.wait(lock, [&] { return m_async_stopping || next() != nullptr; });
+ 			if (m_async_stopping) {
+ 				return;
+ 			}
+-			auto& jobs = !m_async_jobs.empty() ? m_async_jobs : m_async_sibling_jobs;
+-			job        = jobs.front();
+-			jobs.pop_front();
++			auto&      jobs  = *next();
++			const auto found = std::ranges::find_if(jobs, takes);
++			job              = *found;
++			jobs.erase(found);
+ 		}
+ 		Pipeline   pipeline;
+ 		pipeline.native_bindings = job.native;
+@@ -4878,7 +4903,7 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipeline(const CommandBuffer&
+ 				m_async_jobs.push_back({.native = true, .key = key, .stages = stages});
+ 				m_pipeline_waiting = found->second.done;
+ 				lock.unlock();
+-				m_async_available.notify_one();
++				m_async_available.notify_all();
+ 				return nullptr;
+ 			}
+ 			if (!found->second.done->load(std::memory_order_acquire)) {
+@@ -5039,7 +5064,7 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipeline(const CommandBuffer&
+ 				    sibling != m_async_sibling_jobs.end()) {
+ 					m_async_jobs.push_back(*sibling);
+ 					m_async_sibling_jobs.erase(sibling);
+-					m_async_available.notify_one();
++					m_async_available.notify_all();
+ 				}
+ 				if (!wait_until || std::chrono::steady_clock::now() >= *wait_until) {
+ #if defined(ANYPS5_KYTY)
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineCache.h b/source/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineCache.h
+index 379dda998f247fea0a2d38967f286b3e134a7244..544590c688d883b74d94f5eefb7caca4267cc4e4 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineCache.h
++++ b/source/core/kyty/graphics/host_gpu/renderer/pipeline/pipelineCache.h
+@@ -811,7 +811,7 @@ private:
+ 	void QueueAsyncPipeline(const AsyncPipelineJob& job);
+ 	template <typename Matches>
+ 	bool TakeQueuedAsyncPipeline(Matches&& matches);
+-	void AsyncPipelineWorker();
++	void AsyncPipelineWorker(bool draws_only);
+ 	void StopAsyncPipelines();
+ 	void CreateComputePipelineAhead(const ShaderModule& module, const std::vector<uint32_t>& spirv);
+ #if defined(ANYPS5_KYTY)

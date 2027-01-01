@@ -1,0 +1,49 @@
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.cpp b/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.cpp
+index 5c42e2dc76f621fac095d289c76fdb3085d051bb..0548f9b0bad4c78b3ddf14a12357806d43ef3b1b 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.cpp
++++ b/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.cpp
+@@ -5979,6 +5979,24 @@ bool BufferCache::ReplicateBuffer(uint64_t destination, uint64_t count, uint64_t
+ 	return true;
+ }
+ 
++// An image has taken the bytes of a copy directly. It can be just one of the game's views of this memory, or left over from a
++// texture that was there before. What is made from the memory next needs the bytes as well, so they go there too, past the
++// page protection: the image is up to date and stays as it is. When only the card has the source, it is fetched first.
++void BufferCache::CopyBehindImage(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t size) {
++	if (IsRegionGpuModified(src_vaddr, size)) {
++		ReadMemory(src_vaddr, size, false, false);
++	}
++	DrainHostCopiesForWrite(dst_vaddr, size, true);
++	if (auto* copies = m_scheduler.HostCopies(); copies != nullptr && GuestGpu::IsGpuThread()) {
++		const void* src_backing = LibKernel::Memory::FindBackingPointer(src_vaddr, size);
++		if (src_backing == nullptr || copies->MayWriteTo(src_backing, size)) {
++			copies->WaitGuestWrites();
++		}
++	}
++	m_texture_cache.LeaveToNewerWrite(dst_vaddr, size, BufferModSource::CopyBuffer);
++	(void)LibKernel::Memory::TryWriteBacking(dst_vaddr, reinterpret_cast<const void*>(src_vaddr), size);
++}
++
+ void BufferCache::CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t size, bool dst_gds,
+                              bool src_gds) {
+ 	const Common::FrameCensus::SiteTag site(std::strcmp(Common::FrameCensus::t_site, "dispatch") == 0 ? "compute copy"
+@@ -6000,6 +6018,7 @@ void BufferCache::CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t si
+ 		m_scheduler.EndRendering();
+ 		m_scheduler.Context().GetRenderExecutor().FlushDeferredDispatchBarrier();
+ 		if (m_texture_cache.CopyToImage(dst_vaddr, src_vaddr, size)) {
++			CopyBehindImage(dst_vaddr, src_vaddr, size);
+ 			return;
+ 		}
+ 	}
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.h b/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.h
+index 5bbb0455c1c3f461f75b4fa89e9e66e600dbe259..4f6fb7ba368a43128923a2e772fdfb2d09ecc9e6 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.h
++++ b/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.h
+@@ -520,6 +520,7 @@ private:
+ 	void WaitReadbackQueueCopies(vk::Buffer buffer);
+ 	void DrainHostCopies();
+ 	void DrainHostCopiesForWrite(uint64_t vaddr, uint64_t size, bool already_invalidated = false);
++	void CopyBehindImage(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t size);
+ 	void FlushDeferredProtectsToLane();
+ 	bool m_ordered_tracking = false;
+ 	// Guest memory as it was before the last waited read of the execution thread laid the GPU's bytes over it.

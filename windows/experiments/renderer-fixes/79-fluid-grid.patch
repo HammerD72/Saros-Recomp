@@ -1,0 +1,234 @@
+diff --git a/source/core/kyty/CMakeLists.txt b/source/core/kyty/CMakeLists.txt
+index 310b2622a5de03c9a61110d3848399f56641c38b..61d33c655488315411fb587bb987818d608a40b4 100644
+--- a/source/core/kyty/CMakeLists.txt
++++ b/source/core/kyty/CMakeLists.txt
+@@ -216,6 +216,7 @@ kyty_embed_shader(gpu_tiler_shaders buffer_scatter buffer_scatter.comp)
+ kyty_embed_shader(gpu_tiler_shaders prediction_guard prediction_guard.comp)
+ kyty_embed_shader(gpu_tiler_shaders occlusion_counters occlusion_counters.comp)
+ kyty_embed_shader(gpu_tiler_shaders sort_chain sort_chain.comp)
++kyty_embed_shader(gpu_tiler_shaders native_fluid_grid native_fluid_grid.comp)
+ kyty_embed_shader(gpu_tiler_shaders rt_check_compare rt_check_compare.comp)
+ foreach(name IN ITEMS rt_tlas_walk rt_blas_walk hle_tlas hle_blas_refit)
+     kyty_embed_shader(gpu_tiler_shaders ${name} ${name}.comp -DCACHING_PAGEBITS=14)
+diff --git a/source/core/kyty/graphics/host_gpu/nativeCompute.h b/source/core/kyty/graphics/host_gpu/nativeCompute.h
+index 37d90a87989a0da67fdb34b1f26d19b46163a10b..b018b349a34fdc9402d13bf13f6435709d4ada27 100644
+--- a/source/core/kyty/graphics/host_gpu/nativeCompute.h
++++ b/source/core/kyty/graphics/host_gpu/nativeCompute.h
+@@ -2,6 +2,7 @@
+ 
+ // Portable build. Optional replacement modules can be supplied from a local directory.
+ 
++#include "gpu_tiler_shaders/native_fluid_grid_spv.h"
+ #include "graphics/host_gpu/vulkanCommon.h"
+ 
+ #include <cstdint>
+@@ -138,6 +139,12 @@ inline constexpr Target kTargets[] = {
+      0x569a4a7197681197ull, {64, 1, 1}, kNotEmbedded, false},
+     {"8884a8fa5511d688_0", 0x8884a8fa5511d688ull, "KYTY_NATIVE_COMPUTE_8884", "native.spv", 10004, 0xd715a624946b8677ull,
+      0xf7876ab7f7f57f11ull, {64, 1, 1}, kNotEmbedded, false},
++    // Particles of a fluid onto a grid (native_fluid_grid.comp): 3.5 ms a frame in Shattered Rise at any resolution. The
++    // two translations differ in unused constants only. The sums run in another order, so last bits can differ.
++    {"e02b73b38c07029f_0", 0xe02b73b38c07029full, "KYTY_NATIVE_COMPUTE_E02B", "native.spv", 65304, 0x57cda4ad0d848b9aull,
++     0xd1f8d311663af35bull, {64, 1, 1}, NATIVE_FLUID_GRID_SPV, true},
++    {"e02b73b38c07029f_1", 0xe02b73b38c07029full, "KYTY_NATIVE_COMPUTE_E02B", "native.spv", 65300, 0x93b49e192dc2ffe2ull,
++     0xea612bb64c417b06ull, {64, 1, 1}, NATIVE_FLUID_GRID_SPV, true},
+ };
+ inline constexpr size_t kTargetCount = sizeof(kTargets) / sizeof(kTargets[0]);
+ 
+diff --git a/source/core/kyty/graphics/host_gpu/shaders/native_fluid_grid.comp b/source/core/kyty/graphics/host_gpu/shaders/native_fluid_grid.comp
+new file mode 100644
+index 0000000000000000000000000000000000000000..9c950bf3dd7ce9ebd094fab19d89bb85b41434c9
+--- /dev/null
++++ b/source/core/kyty/graphics/host_gpu/shaders/native_fluid_grid.comp
+@@ -0,0 +1,191 @@
++#version 460
++#extension GL_EXT_scalar_block_layout : require
++
++// In place of the game's compute shader e02b73b38c07029f (Saros, once a frame where there is fluid): it turns particles into
++// a grid of density, normal, velocity and colour. Every group is a block of 4x4x4 points. The game's shader lets two threads
++// a point go through the 27 cells around that point, one loop after the other, so each particle near the block is read up to
++// 64 times, and five of six are too far away.
++//
++// Here the group goes through the particles of the cells around the block once, in rounds: it collects those within reach
++// of the block, up to CAPACITY candidates at a time, and then every point goes through that short list.
++// The sums have the same terms in another order, so a value can differ in its last bit.
++//
++// The bindings and the push constants are those of the translated shader (NativeCompute::kTargets).
++
++layout(local_size_x = 64) in;
++
++layout(std430, binding = 0) buffer Words {
++	uint w[];
++} b[7];
++layout(scalar, binding = 58) uniform Constants {
++	uint w[16384];
++} constants[1];
++layout(push_constant, scalar) uniform Push {
++	uint pc[32];
++};
++
++const uint BLOCKS = 0u, CELLS = 2u, POSITIONS = 3u, VELOCITIES = 4u, COLORS = 5u, OUTPUT = 6u;
++const uint CAPACITY = 512u; // candidates in a round, so the list always has room
++
++shared vec4  g_near[CAPACITY];       // position, volume
++shared uvec4 g_values[CAPACITY];     // two pairs of halves of the velocity, two of the color
++shared uint  g_count;
++shared uint  g_first[64]; // of every cell around the block: its first particle,
++shared uint  g_begin[64]; // and how many particles the cells before it have
++shared uint  g_total;
++
++uint  Constant(uint at) { return constants[0].w[(bitfieldExtract(pc[0], 8, 8) >> 2u) + at]; }
++float ConstantF(uint at) { return uintBitsToFloat(Constant(at)); }
++
++struct Particle {
++	vec3  position;
++	float density;
++};
++
++Particle LoadParticle(uint index) {
++	const uint at = (index * pc[12] + bitfieldExtract(pc[0], 24, 8)) >> 2u;
++	const vec2 xy = unpackHalf2x16(b[POSITIONS].w[at]);
++	const vec2 zw = unpackHalf2x16(b[POSITIONS].w[at + 1u]);
++	return Particle(vec3(xy, zw.x), zw.y);
++}
++uvec4 LoadValues(uint index) {
++	const uint v = (index * pc[13] + bitfieldExtract(pc[1], 0, 8)) >> 2u;
++	const uint c = (index * pc[14] + bitfieldExtract(pc[1], 8, 8)) >> 2u;
++	return uvec4(b[VELOCITIES].w[v], b[VELOCITIES].w[v + 1u], b[COLORS].w[c], b[COLORS].w[c + 1u]);
++}
++
++// Ten bits of every coordinate, interleaved, then the rest of the division by the number of buckets.
++uint Spread(uint v) {
++	v = ((v & 0xffu) | (v << 16u)) & 0x030000ffu;
++	v = (v | (v << 8u)) & 0x0300f00fu;
++	v = (v | (v << 4u)) & 0x030c30c3u;
++	return (v | (v << 2u)) & 0x09249249u;
++}
++uvec2 LoadCell(ivec3 cell) { // first particle, end
++	const uvec3 c     = uvec3(cell);
++	const uint  code  = Spread(c.x) | (Spread(c.y) << 1u) | (Spread(c.z) << 2u);
++	const uint  count = Constant(24u);
++	const uint  entry = b[CELLS].w[((count != 0u ? code % count : code) * pc[11] + bitfieldExtract(pc[0], 16, 8)) >> 2u];
++	const uint  first = entry & 0x3ffffu;
++	return uvec2(first, first + (entry >> 18u));
++}
++
++vec3  s_normal;
++float s_density;
++vec3  s_velocity;
++vec4  s_color;
++
++void Add(vec3 to_point, float squared, float reach, vec2 scale, float volume, uvec4 values) {
++	const float q  = reach - squared;
++	const float qq = q * q;
++	const float w  = qq * q * scale.x * volume;
++	s_normal  += to_point * (volume * (qq * scale.y));
++	s_density += w;
++	s_velocity += vec3(unpackHalf2x16(values.x), unpackHalf2x16(values.y).x) * w;
++	s_color    += vec4(unpackHalf2x16(values.z), unpackHalf2x16(values.w)) * w;
++}
++
++void main() {
++	const uint  point  = gl_LocalInvocationID.x;
++	const float grid   = ConstantF(0u);
++	const float radius = ConstantF(1u);
++	const float mass   = ConstantF(3u);
++	const float rest   = ConstantF(4u);
++	const vec3  per    = 1.0 / vec3(ConstantF(28u), ConstantF(29u), ConstantF(30u));
++	const float reach  = radius * radius;
++	const float r3     = abs(radius * radius * radius);
++	const vec2  scale  = vec2(1.5666813850402832, -9.4000883102417) / (r3 * r3 * r3);
++
++	const uint  block_at = (gl_WorkGroupID.x * pc[9] + bitfieldExtract(pc[0], 0, 8)) >> 2u;
++	const uint  block_xy = b[BLOCKS].w[block_at];
++	const uint  block_z  = b[BLOCKS].w[block_at + 1u];
++	const ivec3 block    = ivec3(bitfieldExtract(int(block_xy), 0, 16), bitfieldExtract(int(block_xy), 16, 16),
++	                             bitfieldExtract(int(block_z), 0, 16)) * 3; // signed: the grid lies around the origin
++	const ivec3 local    = ivec3((point & 1u) | ((point >> 2u) & 2u), ((point >> 1u) & 1u) | ((point >> 3u) & 2u),
++	                             ((point >> 2u) & 1u) | ((point >> 4u) & 2u));
++	const vec3  position = grid * (vec3(block + local) + 0.5);
++
++	// The cells around all points of the block. A thread takes one of them.
++	const vec3  low    = grid * (vec3(block) + 0.5);
++	const vec3  high   = grid * (vec3(block + 3) + 0.5);
++	const ivec3 first  = ivec3(floor(per * low)) - 1;
++	const ivec3 cells  = ivec3(floor(per * high)) + 2 - first;
++	bool        listed = all(lessThanEqual(cells, ivec3(4))) && all(greaterThan(cells, ivec3(0)));
++
++	s_normal   = vec3(0.0);
++	s_density  = 0.0;
++	s_velocity = vec3(0.0);
++	s_color    = vec4(0.0);
++	if (listed) {
++		const ivec3 own   = ivec3(point & 3u, (point >> 2u) & 3u, point >> 4u);
++		const uvec2 range = all(lessThan(own, cells)) ? LoadCell(first + own) : uvec2(0u);
++		g_first[point]    = range.x;
++		g_begin[point]    = range.y - range.x;
++		barrier();
++		if (point == 0u) {
++			uint sum = 0u;
++			for (uint i = 0u; i < 64u; i++) {
++				const uint size = g_begin[i];
++				g_begin[i]      = sum;
++				sum += size;
++			}
++			g_total = sum;
++			g_count = 0u;
++		}
++		barrier();
++		const uint total = g_total;
++		for (uint start = 0u; start < total; start += CAPACITY) {
++			const uint end = min(start + CAPACITY, total);
++			for (uint candidate = start + point; candidate < end; candidate += 64u) {
++				uint cell = 0u; // the last one that begins at or before the candidate
++				for (uint bit = 32u; bit != 0u; bit >>= 1u) {
++					if (g_begin[cell + bit] <= candidate) cell += bit;
++				}
++				const uint     i   = g_first[cell] + candidate - g_begin[cell];
++				const Particle p   = LoadParticle(i);
++				const vec3     off = p.position - clamp(p.position, low, high);
++				// A little further than the reach: the points of the block are rounded, too.
++				if (dot(off, off) < reach * 1.0001) {
++					const uint slot = atomicAdd(g_count, 1u);
++					g_near[slot]    = vec4(p.position, mass / (rest * p.density));
++					g_values[slot]  = LoadValues(i);
++				}
++			}
++			barrier();
++			const uint count = g_count;
++			for (uint i = 0u; i < count; i++) {
++				const vec4  p        = g_near[i];
++				const vec3  to_point = position - p.xyz;
++				const float squared  = dot(to_point, to_point);
++				if (squared < reach) Add(to_point, squared, reach, scale, p.w, g_values[i]);
++			}
++			barrier();
++			if (point == 0u) g_count = 0u;
++			barrier();
++		}
++	} else { // another size of the cells than in Saros
++		const ivec3 center = ivec3(floor(per * position));
++		for (int cell = 0; cell < 27; cell++) {
++			const uvec2 range = LoadCell(center + ivec3(cell % 3, (cell / 3) % 3, cell / 9) - 1);
++			for (uint i = range.x; i < range.y; i++) {
++				const Particle p        = LoadParticle(i);
++				const vec3     to_point = position - p.position;
++				const float    squared  = dot(to_point, to_point);
++				if (squared < reach) Add(to_point, squared, reach, scale, mass / (rest * p.density), LoadValues(i));
++			}
++		}
++	}
++
++	const float density  = max(s_density, 0.0);
++	const float per_mass = 1.0 / max(density, 9.9999999747524271e-07);
++	const vec3  normal   = s_normal / max(sqrt(dot(s_normal, s_normal)), 9.99999993922529e-09);
++	const vec3  velocity = s_velocity * per_mass;
++	const vec4  color    = s_color * per_mass;
++	const uint  at       = ((gl_WorkGroupID.x * 64u + point) * pc[15] + bitfieldExtract(pc[1], 16, 8)) >> 2u;
++	b[OUTPUT].w[at + 0u] = packHalf2x16(normal.xy);
++	b[OUTPUT].w[at + 1u] = packHalf2x16(vec2(normal.z, density));
++	b[OUTPUT].w[at + 2u] = packHalf2x16(velocity.xy);
++	b[OUTPUT].w[at + 3u] = packHalf2x16(vec2(velocity.z, 0.0));
++	b[OUTPUT].w[at + 4u] = packHalf2x16(color.xy);
++	b[OUTPUT].w[at + 5u] = packHalf2x16(color.zw);
++}

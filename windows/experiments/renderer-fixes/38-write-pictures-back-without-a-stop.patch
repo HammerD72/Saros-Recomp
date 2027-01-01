@@ -1,0 +1,147 @@
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp b/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp
+index 34c796b53cfbdf840341dae5b84b053b6b83cd08..90b7e46e33a3f31e1068ce287d3abc61883eab31 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp
++++ b/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp
+@@ -19,6 +19,7 @@
+ #include "graphics/host_gpu/renderer/cache/compareWriteBack.h"
+ #endif
+ #include "graphics/host_gpu/renderer/commandScheduler.h"
++#include "graphics/host_gpu/renderer/execHelpers.h"
+ #include "graphics/host_gpu/renderer/SarosDispatchTimer.h"
+ #include "graphics/host_gpu/renderer/image/imageView.h"
+ #include "graphics/host_gpu/renderer/image/textureCommon.h"
+@@ -4763,6 +4764,21 @@ void AddWrittenPages(RangeSet& written, uint64_t address, uint64_t size) {
+ 	written.Add(first, Common::AlignUp(address + size, TRACKER_PAGE_SIZE) - first);
+ }
+ 
++// A picture on its way back to game memory is compared and copied byte by byte, up to 40 MiB of it, while the command
++// processor may wait. Four threads share that. KYTY_SHARE_WRITE_BACKS=0: one thread, as before.
++bool SharesWriteBacks() {
++	static const bool on = [] {
++		const char* value = std::getenv("KYTY_SHARE_WRITE_BACKS");
++		return value == nullptr || value[0] != '0';
++	}();
++	return on;
++}
++
++struct WriteBackTimes {
++	std::atomic<uint64_t> count {0}, bytes {0}, ns {0}, longest_ns {0};
++};
++WriteBackTimes g_write_back_times;
++
+ void WriteBackChanged(uint64_t address, const uint8_t* result, const uint8_t* snapshot,
+                       uint64_t size, RangeSet& written) {
+ 	const auto current = PooledBytes::Acquire(size);
+@@ -4899,14 +4915,35 @@ bool TextureCache::DownloadImageMemory(ImageId id) {
+ 			    }
+ 		    };
+ #if defined(ANYPS5_KYTY)
+-		    RangeSet written;
+-		    store([&](uint64_t address, uint64_t offset, uint64_t size) {
++		    RangeSet   written;
++		    const auto started = std::chrono::steady_clock::now();
++		    const auto put     = [&](uint64_t address, uint64_t offset, uint64_t size, RangeSet& pages) {
+ 			    if (snapshot) {
+-				    WriteBackChanged(address, download.mapped + offset, snapshot.Data() + offset, size, written);
++				    WriteBackChanged(address, download.mapped + offset, snapshot.Data() + offset, size, pages);
+ 			    } else {
+ 				    LibKernel::Memory::WriteBacking(address, download.mapped + offset, size);
+-				    AddWrittenPages(written, address, size);
++				    AddWrittenPages(pages, address, size);
++			    }
++		    };
++		    store([&](uint64_t address, uint64_t offset, uint64_t size) {
++			    constexpr uint64_t Part = 512 * 1024;
++			    if (size < 4 * Part || !SharesWriteBacks()) {
++				    put(address, offset, size, written);
++				    return;
+ 			    }
++			    static std::mutex  helpers_mutex;
++			    static ExecHelpers helpers;
++			    std::scoped_lock   helpers_lock {helpers_mutex};
++			    std::mutex         merge;
++			    helpers.ParallelFor(static_cast<uint32_t>((size + Part - 1) / Part), 1, [&](uint32_t begin, uint32_t end) {
++				    for (uint64_t part = begin; part < end; part++) {
++					    RangeSet   pages;
++					    const auto at = part * Part;
++					    put(address + at, offset + at, std::min(Part, size - at), pages);
++					    std::scoped_lock merge_lock {merge};
++					    pages.ForEach([&](uint64_t first, uint64_t last) { written.Add(first, last - first); });
++				    }
++			    });
+ 		    });
+ 		    // The memory has new contents. A buffer that holds a copy of it has to load it again.
+ 		    if (WriteBackMarksPages()) {
+@@ -4923,6 +4960,16 @@ bool TextureCache::DownloadImageMemory(ImageId id) {
+ 			    m_page_manager.UpdatePageWatchers<false, true>(write_back.range.address,
+ 			                                                   write_back.range.size);
+ 		    }
++#if defined(ANYPS5_KYTY)
++		    const auto took =
++		        static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count());
++		    g_write_back_times.count.fetch_add(1, std::memory_order_relaxed);
++		    g_write_back_times.bytes.fetch_add(write_back.range.size, std::memory_order_relaxed);
++		    g_write_back_times.ns.fetch_add(took, std::memory_order_relaxed);
++		    for (auto longest = g_write_back_times.longest_ns.load(std::memory_order_relaxed);
++		         longest < took && !g_write_back_times.longest_ns.compare_exchange_weak(longest, took, std::memory_order_relaxed);) {
++		    }
++#endif
+ 		    {
+ 			    std::scoped_lock write_back_lock {m_write_back_mutex};
+ 			    std::erase(m_write_backs, pending);
+@@ -5497,6 +5544,10 @@ void TextureCache::RunGarbageCollector() {
+ 				             " ticks, %" PRIu64 " images freed (%" PRIu64 " MiB)\n",
+ 				             m_total_used_memory >> 20, m_trigger_gc_memory >> 20, tick - m_gc_report_tick, m_gc_freed,
+ 				             m_gc_freed_bytes >> 20);
++				std::fprintf(stderr, "[texture-gc] pictures written back to game memory: %" PRIu64 " (%" PRIu64 " MiB), %.1f ms in all, the longest %.1f ms\n",
++				             g_write_back_times.count.exchange(0), g_write_back_times.bytes.exchange(0) >> 20,
++				             static_cast<double>(g_write_back_times.ns.exchange(0)) / 1e6,
++				             static_cast<double>(g_write_back_times.longest_ns.exchange(0)) / 1e6);
+ 				m_gc_report_at   = now + std::chrono::seconds(10);
+ 				m_gc_report_tick = tick;
+ 				m_gc_freed = m_gc_freed_bytes = 0;
+@@ -5507,6 +5558,16 @@ void TextureCache::RunGarbageCollector() {
+ 	if (m_total_used_memory < m_trigger_gc_memory) {
+ 		return;
+ 	}
++	// Pictures that the GPU drew go back to game memory before they are freed. Up to twenty at once stopped the game for
++	// 0.1 to 0.3 seconds. The collector now has a credit of 8 MiB a round for that, and 64 MiB when memory is very short: one
++	// large picture every few frames. KYTY_SPREAD_WRITE_BACKS=0: no limit, as before.
++	static const bool spread = [] {
++		const char* value = std::getenv("KYTY_SPREAD_WRITE_BACKS");
++		return value == nullptr || value[0] != '0';
++	}();
++	constexpr int64_t MiB  = 1024 * 1024;
++	const int64_t     more = m_total_used_memory >= m_critical_gc_memory ? 64 * MiB : 8 * MiB;
++	m_gc_write_back_credit = std::min(m_gc_write_back_credit + more, more);
+ 	const auto collect = [&](bool allow_aggressive) {
+ 		bool     pressured  = m_total_used_memory >= m_pressure_gc_memory;
+ 		bool     aggressive = allow_aggressive && m_total_used_memory >= m_critical_gc_memory;
+@@ -5538,9 +5599,12 @@ void TextureCache::RunGarbageCollector() {
+ 			    owner->info.extent.height <= 1024) {
+ 				continue;
+ 			}
+-			if (owner->SafeToDownload() &&
+-			    (!pressured || owner->info.HasStencil() || !DownloadImageMemory(id))) {
+-				continue;
++			if (owner->SafeToDownload()) {
++				const auto size = static_cast<int64_t>(owner->info.data.size);
++				if (!pressured || owner->info.HasStencil() || (spread && m_gc_write_back_credit <= 0) || !DownloadImageMemory(id)) {
++					continue;
++				}
++				m_gc_write_back_credit -= size;
+ 			}
+ 			--deletions;
+ 			m_gc_freed++;
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.h b/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.h
+index c73481bdc36442d112125187a582c332d376ebfc..01c622998d7bafeac17675aa604a818b2281bcb7 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.h
++++ b/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.h
+@@ -592,6 +592,7 @@ private:
+ 	uint64_t         m_gc_freed               = 0;
+ 	uint64_t         m_gc_freed_bytes         = 0;
+ 	uint64_t         m_gc_report_tick         = 0;
++	int64_t          m_gc_write_back_credit   = 0; // bytes the collector may write back now, see RunGarbageCollector
+ 	std::chrono::steady_clock::time_point m_gc_report_at {};
+ 	bool             m_gc_log                 = false;
+ 	// First (low-pressure) tier: an image must also have been unused this long (0 = ticks only).

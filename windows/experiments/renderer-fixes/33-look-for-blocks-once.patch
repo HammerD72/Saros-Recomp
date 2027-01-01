@@ -1,0 +1,113 @@
+diff --git a/source/core/kyty/graphics/shader/recompiler/backend/spirv/SpirvWaveSplit.cpp b/source/core/kyty/graphics/shader/recompiler/backend/spirv/SpirvWaveSplit.cpp
+index f88170a4126b27e7125d0750a61aad077695b1b8..0bb13bec374eb6c125f77e374455bdcc928a98ab 100644
+--- a/source/core/kyty/graphics/shader/recompiler/backend/spirv/SpirvWaveSplit.cpp
++++ b/source/core/kyty/graphics/shader/recompiler/backend/spirv/SpirvWaveSplit.cpp
+@@ -192,6 +192,8 @@ private:
+ 	std::vector<uint8_t> m_block_div;
+ 	std::vector<uint8_t> m_phi_div;
+ 
++	std::vector<std::vector<uint32_t>> m_regions;  // for a block that opens a construct: the blocks in it
++
+ 	uint32_t Word(const Inst& inst, uint32_t index) const { return m_in[inst.first + index]; }
+ 	uint32_t Operands(const Inst& inst) const { return inst.offset + inst.count - inst.first; }
+ 
+@@ -639,13 +641,17 @@ private:
+ 		m_block_div.assign(m_blocks.size(), 0);
+ 		m_phi_div.assign(m_blocks.size(), 0);
+ 		ComputeImpure();
+-		std::vector<std::vector<uint32_t>> loops(m_blocks.size());
+-		for (uint32_t b = 0; b < m_blocks.size(); b++) {
+-			const auto& block = m_blocks[b];
+-			if (block.merge != 0 && m_insts[block.end - 1].op == spv::OpLoopMerge) {
+-				loops[b] = Reach(block, block.merge);
+-			}
++		// Which blocks lie in a construct never changes here. Looking for them again for every pair of a divergent branch
++		// and a construct took up to ten seconds for one large compute shader.
++		m_regions.assign(m_blocks.size(), {});
++		std::vector<std::vector<uint32_t>> around(m_blocks.size());  // the constructs that a block lies in, in order
++		for (uint32_t h = 0; h < m_blocks.size(); h++) {
++			const auto& block = m_blocks[h];
++			if (block.merge == 0) continue;
++			m_regions[h] = Reach(block, block.merge);
++			for (const auto inner: m_regions[h]) around[inner].push_back(h);
+ 		}
++		const auto is_loop = [&](uint32_t h) { return m_insts[m_blocks[h].end - 1].op == spv::OpLoopMerge; };
+ 		const auto& entry = m_functions[m_entry_function];
+ 		for (uint32_t i = m_first_function; i < m_insts.size(); i++) {
+ 			const auto& inst = m_insts[i];
+@@ -738,7 +744,7 @@ private:
+ 				const auto& term  = m_insts[block.end];
+ 				if ((term.op != spv::OpBranchConditional && term.op != spv::OpSwitch) || !Div(Word(term, 0))) continue;
+ 				if (block.merge != 0) {
+-					const auto region = Reach(block, block.merge);
++					const auto& region = m_regions[b];
+ 					for (const auto inner: region) divide_block(inner);
+ 					divide_phis(block.merge);
+ 					std::vector<uint32_t> exits;
+@@ -747,13 +753,11 @@ private:
+ 							if (next != block.merge) exits.push_back(next);
+ 						}
+ 					}
+-					for (uint32_t h = 0; h < m_blocks.size(); h++) {
++					for (const auto h: around[b]) {
++						if (h == b) continue;
+ 						const auto& outer = m_blocks[h];
+-						if (outer.merge == 0 || h == b) continue;
+ 						const auto& merge = m_insts[outer.end - 1];
+-						const bool  loop  = merge.op == spv::OpLoopMerge;
+-						const auto  body  = loop ? loops[h] : Reach(outer, outer.merge);
+-						if (std::find(body.begin(), body.end(), b) == body.end()) continue;
++						const bool  loop  = is_loop(h);
+ 						const bool left = std::any_of(exits.begin(), exits.end(), [&](uint32_t next) {
+ 							return next == outer.merge || (loop && (next == Word(merge, 1) || next == outer.label));
+ 						});
+@@ -765,7 +769,7 @@ private:
+ 							}
+ 							continue;
+ 						}
+-						for (const auto inner: body) divide_block(inner);
++						for (const auto inner: m_regions[h]) divide_block(inner);
+ 						divide_block(h);
+ 						divide_phis(outer.merge);
+ 					}
+@@ -773,7 +777,7 @@ private:
+ 				}
+ 				std::vector<uint32_t> targeted;
+ 				for (uint32_t h = 0; h < m_blocks.size(); h++) {
+-					if (loops[h].empty() && m_insts[m_blocks[h].end - 1].op != spv::OpLoopMerge) continue;
++					if (!is_loop(h)) continue;
+ 					const auto& merge = m_insts[m_blocks[h].end - 1];
+ 					for (const auto next: block.successors) {
+ 						if (next == m_blocks[h].label || next == Word(merge, 0) || next == Word(merge, 1)) {
+@@ -786,10 +790,10 @@ private:
+ 					m_unstructured_exit = true;
+ 					changed             = true;
+ 				}
+-				for (uint32_t h = 0; h < m_blocks.size(); h++) {
+-					if (std::find(loops[h].begin(), loops[h].end(), b) == loops[h].end()) continue;
++				for (const auto h: around[b]) {
++					if (!is_loop(h)) continue;
+ 					if (!targeted.empty() && std::find(targeted.begin(), targeted.end(), h) == targeted.end()) continue;
+-					for (const auto inner: loops[h]) divide_block(inner);
++					for (const auto inner: m_regions[h]) divide_block(inner);
+ 					divide_block(h);
+ 					divide_phis(m_blocks[h].merge);
+ 				}
+@@ -832,7 +836,7 @@ private:
+ 			    (term.op != spv::OpBranchConditional && term.op != spv::OpSwitch) || !Div(Word(term, 0))) {
+ 				continue;
+ 			}
+-			for (const auto inner: Reach(block, block.merge)) {
++			for (const auto inner: m_regions[b]) {
+ 				if (owner[inner] == None) owner[inner] = b;
+ 			}
+ 		}
+@@ -848,7 +852,7 @@ private:
+ 				return false;
+ 			}
+ 			const auto& header = m_blocks[owner[b]];
+-			for (const auto inner: Reach(header, header.merge)) {
++			for (const auto inner: m_regions[owner[b]]) {
+ 				for (uint32_t j = m_blocks[inner].begin; j <= m_blocks[inner].end; j++) {
+ 					const auto& other = m_insts[j];
+ 					if (other.op == spv::OpFunctionCall && CallDivergent(other)) {

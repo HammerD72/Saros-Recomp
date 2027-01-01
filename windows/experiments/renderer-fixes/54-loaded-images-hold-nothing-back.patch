@@ -1,0 +1,101 @@
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp b/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp
+index 33efd1e1af60017167cd0563852d1d48225a81d1..8d51634815d93bab7449de3d8a07aa1a24eb3de7 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp
++++ b/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp
+@@ -787,6 +787,11 @@ void TextureCache::FreeImage(ImageId id) {
+ 	DeleteImage(id);
+ }
+ 
++bool TextureCache::HoldsPicture(const Image& image) const noexcept {
++	return image.HasOwnTexels() || image.binding.is_target || image.binding.shader_write ||
++	       (image.usage.render_target && m_gc_tick - image.tick_accessed_last <= NumFramesBeforeRemoval);
++}
++
+ void TextureCache::NoteDiscardedTarget(ImageId id, const Image& image) {
+ 	if (!IsTargetImage(image) || image.info.data.Empty() || m_download_images.contains(id) ||
+ 	    m_readback_consumers.contains(ReadbackConsumerKey(image.info))) {
+@@ -1874,7 +1879,7 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
+ 					return {ExpandImage(requested, cached_id)};
+ 				}
+ 				// Another number of levels or layers as well: both can stay, like textures with rows of different lengths.
+-				if (safe_to_delete) {
++				if (safe_to_delete && !cached.HasOwnTexels()) {
+ 					FreeImage(cached_id);
+ 				}
+ 				return {};
+@@ -2342,6 +2347,9 @@ void TextureCache::InitializeImage(ImageId id, RefreshSite site, const MetadataC
+ 			}
+ 		}
+ 		image.ClearBufferModified();
++		// It holds what memory holds, until the GPU writes it again.
++		image.ClearGpuModified();
++		image.overwritten.reset();
+ 	}
+ 	image.RefreshComplete();
+ }
+@@ -3951,10 +3959,7 @@ ImageId TextureCache::FindImageImpl(ImageDesc& desc, bool exact_format, bool spe
+ 					       image->heap_refs.load(std::memory_order_relaxed) != 0u &&
+ 					       image->info.data.address == desc.info.data.address &&
+ 					       image->info.type == desc.info.type &&
+-					       image->info.extent != desc.info.extent &&
+-					       (image->IsGpuModified() || image->binding.is_target ||
+-					        image->binding.shader_write || image->usage.render_target ||
+-					        KeepsStaleTableTextures());
++					       image->info.extent != desc.info.extent && (HoldsPicture(*image) || KeepsStaleTableTextures());
+ 				});
+ 				if (holder != candidates.end()) {
+ 					desc.refused_by = *holder;
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.h b/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.h
+index 0688df54bf925d9d6b283efbb1c79223ef916252..f9ff4e89ab279e103a57a7a0256ab6b268de6c02 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.h
++++ b/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.h
+@@ -530,6 +530,8 @@ private:
+ 	[[nodiscard]] static uint64_t ReadbackConsumerKey(const ImageInfo& info) noexcept;
+ 	void                      NoteDiscardedTarget(ImageId id, const Image& image);
+ 	[[nodiscard]] static bool IsTargetImage(const Image& image) noexcept;
++	// It has a picture that memory does not have, or is in use as a target: an old description must not take its place.
++	[[nodiscard]] bool HoldsPicture(const Image& image) const noexcept;
+ 	[[nodiscard]] bool        WasDiscardedTarget(const Image& image) const;
+ 
+ 	GraphicContext&                                   m_graphics;
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/image/image.h b/source/core/kyty/graphics/host_gpu/renderer/image/image.h
+index e6d1be53ba5ff0b8c70b143336d937fbbdf8cda0..93be669744cf7f306b665491509d0ce166434a64 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/image/image.h
++++ b/source/core/kyty/graphics/host_gpu/renderer/image/image.h
+@@ -304,6 +304,12 @@ public:
+ 	[[nodiscard]] bool SafeToDownload() const noexcept {
+ 		return IsGpuModified() && !IsBufferModified() && !IsCpuDirty();
+ 	}
++	// The GPU has texels that memory does not have, also while a small write at the image's start or a change beside it is still to
++	// be looked at.
++	[[nodiscard]] bool HasOwnTexels() const noexcept {
++		return !m_cpu_dirty &&
++		       ((m_gpu_modified && !m_buffer_modified) || (m_buffer_modified && buffer_mod_prefix != 0 && buffer_mod_prefix_gpu));
++	}
+ 	[[nodiscard]] bool IsTracked() const noexcept { return track_addr != 0 && track_addr_end != 0; }
+ 	[[nodiscard]] uint64_t AccountedSize() const noexcept {
+ 		return backing.image == nullptr ? 0 : Common::AlignUp(info.data.size, 1024);
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/renderContext.cpp b/source/core/kyty/graphics/host_gpu/renderer/renderContext.cpp
+index 204c3b1c5784a654fbdcb4a664225f3874eca883..db3c1cca1c05f45f902ade9f02849136c19d6a46 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/renderContext.cpp
++++ b/source/core/kyty/graphics/host_gpu/renderer/renderContext.cpp
+@@ -355,14 +355,12 @@ bool RenderContext::WriteAroundGpuWrites(void* destination, const void* data, ui
+ 		return false;
+ 	}
+ 	m_texture_cache.LeaveToNewerWrite(vaddr, size, BufferModSource::None);
+-	if (m_texture_cache.IsRegionGpuModified(vaddr, size)) {
+-		if (!m_buffer_cache.WriteAroundGpuWrites(vaddr, data, size)) {
+-			return false;
+-		}
+-		m_texture_cache.InvalidateMemory(vaddr, size);
+-		return true;
++	if (!m_buffer_cache.WriteAroundGpuWrites(vaddr, data, size)) {
++		return false;
+ 	}
+-	return m_buffer_cache.WriteAroundGpuWrites(vaddr, data, size);
++	// The write went past the page protection, so nobody else tells the images there.
++	m_texture_cache.InvalidateMemory(vaddr, size);
++	return true;
+ }
+ 
+ bool RenderContext::InvalidateMemory(uint64_t vaddr, uint64_t size) {

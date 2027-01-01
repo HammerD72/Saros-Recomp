@@ -1,0 +1,500 @@
+diff --git a/source/core/kyty/graphics/guest_gpu/command_processor/commandProcessor.h b/source/core/kyty/graphics/guest_gpu/command_processor/commandProcessor.h
+index 0edbf2c13833eeaed1f12968fa3983f0e405f926..e665f685841cc4a04be2e46f2e6e32ac37d2fed3 100644
+--- a/source/core/kyty/graphics/guest_gpu/command_processor/commandProcessor.h
++++ b/source/core/kyty/graphics/guest_gpu/command_processor/commandProcessor.h
+@@ -326,6 +326,7 @@ private:
+ 	uint32_t                               m_psr_decompressed_size = 0;
+ 	RayTracing::GuestBlasBuild m_psr_blas_built;
+ 	std::unordered_map<uint64_t, Psr::Shader> m_cs_psr_shaders;
++	uint64_t                                  m_cs_psr_generation = 0;
+ 
+ 	alignas(64) uint64_t m_synthetic_occlusion_counter = 0;
+ 	uint64_t m_batch_tick = 0;
+diff --git a/source/core/kyty/graphics/guest_gpu/graphicsRun.cpp b/source/core/kyty/graphics/guest_gpu/graphicsRun.cpp
+index 3423ba37f6b5e96b25bf41ae9fcb2b27d5b12f46..7f451704429bf4c1aadabac1ebbfd07a7f908249 100644
+--- a/source/core/kyty/graphics/guest_gpu/graphicsRun.cpp
++++ b/source/core/kyty/graphics/guest_gpu/graphicsRun.cpp
+@@ -4881,6 +4881,11 @@ void CommandProcessor::ExecuteDrawIndirect(const GpuOperation& operation) {
+ }
+ 
+ Psr::Shader CommandProcessor::ComputePsrShader(uint64_t data_addr) {
++	// Other code can come to lie at an address later.
++	if (const auto generation = ShaderMapGeneration(); m_cs_psr_generation != generation) {
++		m_cs_psr_generation = generation;
++		m_cs_psr_shaders.clear();
++	}
+ 	auto [it, inserted] = m_cs_psr_shaders.try_emplace(data_addr, Psr::Shader::None);
+ 	if (inserted) {
+ 		it->second = Psr::IdentifyShader(data_addr);
+@@ -5136,6 +5141,10 @@ void CommandProcessor::EmitHleRefit() {
+ }
+ 
+ bool CommandProcessor::HleTlasBuild::Native() const {
++	// The newer library leaves room for one node for every two instances. That is too little for five instances only.
++	if (format == RayTracing::HleTlasFormat::Base515 && RayTracing::HleTlasNodes(count) > std::max(count / 2u, 1u)) {
++		return false;
++	}
+ 	return count == 0 || (input != 0 && stride >= 96 && stride % 16 == 0 &&
+ 	                      count <= RayTracing::HleTlasMaxInstances);
+ }
+@@ -5147,6 +5156,11 @@ bool CommandProcessor::HleTlasDispatch(uint64_t data_addr) {
+ 	using Psr::Shader;
+ 	const auto shader = ComputePsrShader(data_addr);
+ 	if (shader == Shader::None) {
++		if (m_hle_tlas_window && Psr::KnownByCode()) {
++			// No other pass has ever been seen within a build. This one may belong to it, so the game builds its trees itself
++			// from now on. The build that has begun is still finished natively.
++			Psr::StopReplacement("a pass that is not known runs within a top level build", nullptr);
++		}
+ 		return false;
+ 	}
+ 	if (!Psr::IsTopLevelBuildShader(shader)) {
+@@ -5166,12 +5180,14 @@ bool CommandProcessor::HleTlasDispatch(uint64_t data_addr) {
+ 	const auto& user = GetShCtx().GetCs().cs_user_sgpr.value;
+ 	const auto  list = [&] {
+ 		const bool base252 = Psr::LibraryGeneration() == Psr::Generation::Base252;
++		const bool base515 = Psr::LibraryGeneration() == Psr::Generation::Base515;
+ 		const auto v       = base252 ? 4u : 6u;
+ 		return HleTlasBuild {.input  = uint64_t {user[v]} | (uint64_t {user[v + 1] & 0xffffu} << 32u),
+ 		                     .stride = (user[v + 1] >> 16u) & 0x3fffu,
+ 		                     .count  = user[v + 2],
+-		                     .format = base252 ? RayTracing::HleTlasFormat::Base252
+-		                                       : RayTracing::HleTlasFormat::Base460};
++		                     .format = base252   ? RayTracing::HleTlasFormat::Base252
++		                               : base515 ? RayTracing::HleTlasFormat::Base515
++		                                         : RayTracing::HleTlasFormat::Base460};
+ 	};
+ 	if (m_guest_tlas_builds != 0) {
+ 		if (shader == Shader::MortonComputeBoundingBoxForInstances) {
+@@ -5200,6 +5216,9 @@ bool CommandProcessor::HleTlasDispatch(uint64_t data_addr) {
+ 		} else if (shader == Shader::CollapseToQbvhSimpleTop && ++m_hle_tlas_finished >= m_hle_tlas_builds.size()) {
+ 			m_hle_tlas_window = false;
+ 			m_hle_tlas_known  = Psr::ReplacementEnabled();
++			if (m_hle_tlas_known) {
++				std::fprintf(stderr, "[native-tree-build] a whole top level was seen, the renderer builds them from now on\n");
++			}
+ 		}
+ 		return false;
+ 	}
+@@ -5226,7 +5245,10 @@ void CommandProcessor::EmitHleTlas() {
+ 	for (const auto& build: m_hle_tlas_builds) {
+ 		if (build.header == 0 || !build.Native()) continue;
+ 		std::array<uint32_t, 32> header {};
+-		const auto               size = RayTracing::HleTlasHeader(build.count, build.format, header);
++		// Base515: the header that says where the instances lie may not be written yet, so the range is a bound.
++		const uint64_t size = build.format == RayTracing::HleTlasFormat::Base515
++		                          ? 4096u + uint64_t {build.count} * 4u * 128u
++		                          : RayTracing::HleTlasHeader(build.count, build.format, header);
+ 		if (GuestRange {build.header, size}.Valid()) {
+ 			write_ranges.emplace_back(build.header, size);
+ 		}
+@@ -5249,6 +5271,9 @@ void CommandProcessor::EmitHleTlas() {
+ 		std::vector<uint8_t>  list;
+ 		std::vector<uint64_t> blases;
+ 		std::vector<uint8_t>  recorded(builds.size());
++		std::vector<uint32_t> offsets(builds.size()); // Base515: where the instances lie behind the header
++		bool                  addresses = false;      // writes that only the page table knows
++		bool                  unknown   = false;      // shapes that only the card knows
+ 		for (size_t index = 0; index < builds.size(); index++) {
+ 			const auto& build = builds[index];
+ 			if (build.header == 0 || !build.Native()) {
+@@ -5260,7 +5285,22 @@ void CommandProcessor::EmitHleTlas() {
+ 				continue;
+ 			}
+ 			std::array<uint32_t, 32> header {};
+-			const auto size = RayTracing::HleTlasHeader(build.count, build.format, header);
++			const bool own_header = build.format != RayTracing::HleTlasFormat::Base515;
++			uint32_t   size       = RayTracing::HleTlasHeader(build.count, build.format, header);
++			if (!own_header) {
++				std::array<uint32_t, 64> guest {};
++				if (GuestRange {build.header, sizeof(guest)}.Valid()) {
++					ReadGuestAroundGpuWrites(build.header, guest.data(), sizeof(guest));
++				}
++				offsets[index] = RayTracing::HleTlasGuestLayout(guest, build.count);
++				if (offsets[index] == 0) {
++					std::fprintf(stderr, "[native-tree-build] %u instances, header at 0x%llx: %08x %08x, version %u, instances at %x\n",
++					             build.count, static_cast<unsigned long long>(build.header), guest[0], guest[1], guest[63], guest[12]);
++					Psr::StopReplacement("the header of a top level is not one the native build knows", nullptr);
++					continue;
++				}
++				size = offsets[index] + build.count * 128u;
++			}
+ 			if (!GuestRange {build.header, size}.Valid()) {
+ 				Common::HackNotice::Report("native TLAS build skipped for a TLAS outside guest memory",
+ 				                           "CommandProcessor::HleTlasDispatch", 0, build.stride,
+@@ -5272,6 +5312,15 @@ void CommandProcessor::EmitHleTlas() {
+ 				if (!cache.PrepareDeviceAddressRead(build.input, bytes)) {
+ 					continue;
+ 				}
++				// A list that the card has written itself is not waited for. The shapes in it are then found as
++				// for a top level that the game's own passes have built.
++				if (!own_header && cache.IsRegionGpuModified(build.input, bytes)) {
++					unknown = true;
++					(void)cache.ObtainBuffer(build.header + 256u, size - 256u, true);
++					context.ForgetHleTlas(build.header);
++					recorded[index] = 1;
++					continue;
++				}
+ 				list.resize(bytes);
+ 				ReadGuestAroundGpuWrites(build.input, list.data(), bytes);
+ 				blases.clear();
+@@ -5291,12 +5340,15 @@ void CommandProcessor::EmitHleTlas() {
+ 					}
+ 				}
+ 			}
+-			Libs::LibKernel::Memory::WriteBacking(build.header, header.data(), sizeof(header));
++			if (own_header) {
++				Libs::LibKernel::Memory::WriteBacking(build.header, header.data(), sizeof(header));
++				addresses = true;
++			}
+ 			(void)cache.ObtainBuffer(build.header + 256u, size - 256u, true);
+ 			context.NoteHleTlas(build.header, size, build.count != 0 ? blases : std::vector<uint64_t> {});
+ 			recorded[index] = 1;
+ 		}
+-		context.PrepareBda(true, false);
++		context.PrepareBda(addresses, unknown);
+ 		auto& command = context.GetCommandScheduler().Current();
+ 		command.EndRendering();
+ 		for (size_t index = 0; index < builds.size(); index++) {
+@@ -5304,7 +5356,7 @@ void CommandProcessor::EmitHleTlas() {
+ 				const auto& build = builds[index];
+ 				context.GetRayTracing()->RecordHleTlas(command.Handle(), build.input,
+ 				                                            build.count, build.stride,
+-				                                            build.header, build.format);
++				                                            build.header, build.format, offsets[index]);
+ 			}
+ 		}
+ 	}, {}, true, false, false, cb_b, cb_e, std::move(cb_extra));
+diff --git a/source/core/kyty/graphics/guest_gpu/psrShaders.cpp b/source/core/kyty/graphics/guest_gpu/psrShaders.cpp
+index 044ba613a886d2d2fa4b09bf5605aa94c28cc0b9..770134e00f9a47b318ee33a588d7b4060efecafd 100644
+--- a/source/core/kyty/graphics/guest_gpu/psrShaders.cpp
++++ b/source/core/kyty/graphics/guest_gpu/psrShaders.cpp
+@@ -7,6 +7,8 @@
+ #include <algorithm>
+ #include <array>
+ #include <atomic>
++#include <cstdio>
++#include <cstdlib>
+ #include <cstring>
+ #include <iterator>
+ #include <string_view>
+@@ -69,8 +71,39 @@ constexpr NamedShader Names[] = {
+     {"psr_decompress_compute_fan_node_shader_mesh_3", Shader::DecompressComputeFanNode},
+ };
+ 
++struct KnownCode {
++	uint64_t hash;
++	Shader   shader;
++};
++
++// The passes of a top level build of the newer library (its trees carry the version 10), by the hash of their code: the
++// runtime does not always hand over the names of shaders. These are all that ran between the first and the last pass in
++// 148 recorded builds of Saros, in this order.
++constexpr KnownCode NewerTopLevelCodes[] = {
++    {0xc5d1ad4c1b4f1362ull, Shader::MortonComputeBoundingBoxForInstances},
++    {0xf470291b599736f7ull, Shader::MortonInitializeIndirectArgsTop},
++    {0xa88928de76907399ull, Shader::SinglePassScanInitializeDescriptors},
++    {0x67cfb95cae967b09ull, Shader::SinglePassScanUint32},
++    {0xb4cbd0fe45a1af90ull, Shader::MortonComputeValidInstanceIndices},
++    {0x3bd89d7409e3497bull, Shader::MortonSetupIndirectArgsTop},
++    {0x9d91c113f1aa2b25ull, Shader::MortonInitOneInstanceRootNode},
++    {0x063e349f055bf379ull, Shader::MortonComputeCodeForInstances},
++    {0xd471db8330f625c4ull, Shader::BitonicSortPassKeyValueIndirect},
++    {0x8112e5e1eff744e4ull, Shader::MortonBuildQbvhHierarchyForInstances},
++    {0xeac4747945a8f846ull, Shader::MortonBuildInstanceNode},
++    {0x980b280761ddee24ull, Shader::MortonRefitQbvhHierarchyForInstances},
++    {0xcbe672c242463bc8ull, Shader::MortonRotateTreeFirstRunTop},
++    {0xf0e29b98215b1f52ull, Shader::MortonRotateTreeTop},
++    {0xd43528010570ce1bull, Shader::CollapseToQbvhSimpleComputeCompactedNodesIndirect},
++    {0x64503a2f13e7cad5ull, Shader::SinglePassScanSetupIndirectArgsVec2u},
++    {0xa424b0d831e76be0ull, Shader::SinglePassScanInitializeDescriptorsVec2uIndirect},
++    {0xbd045355d929145cull, Shader::SinglePassScanVec2uIndirect},
++    {0xcbcbfffd783a5eebull, Shader::CollapseToQbvhSimpleTop},
++};
++
+ std::atomic<Generation> g_generation {Generation::Unknown};
+ std::atomic<bool>       g_generation_known {false};
++std::atomic<bool>       g_known_by_code {false};
+ std::atomic<bool>       g_replacement_stopped {false};
+ constexpr std::array NewerOpcodes {ShaderRecompiler::Decoder::Opcode::V_PERM_B32,
+                                    ShaderRecompiler::Decoder::Opcode::V_MSAD_U8,
+@@ -154,6 +187,15 @@ Generation DetectGeneration() {
+ 	return newer && !older ? Generation::Base515 : Generation::Unknown;
+ }
+ 
++// KYTY_NATIVE_TREE_BUILD=0: the top levels of the newer library (Base515) are built by the game's own passes again.
++bool NewerTopLevelsNative() {
++	static const bool on = [] {
++		const char* value = std::getenv("KYTY_NATIVE_TREE_BUILD");
++		return value == nullptr || value[0] != '0';
++	}();
++	return on;
++}
++
+ }
+ 
+ Generation LibraryGeneration() {
+@@ -207,9 +249,34 @@ CodeMatch IdentifyCode(std::span<const uint32_t>) {
+ 	return {};
+ }
+ 
++static Shader IdentifyByCode(uint64_t code_address) {
++	if (!NewerTopLevelsNative() || ShaderMapGeneration() == 0) {
++		return Shader::None;
++	}
++	const auto hash = ShaderHashAt(code_address);
++	for (const auto& known: NewerTopLevelCodes) {
++		if (known.hash == hash) {
++			if (!g_known_by_code.exchange(true, std::memory_order_acq_rel)) {
++				g_generation.store(Generation::Base515, std::memory_order_release);
++				g_generation_known.store(true, std::memory_order_release);
++				std::fprintf(stderr, "[native-tree-build] passes of the newer ray tracing library recognized by their code\n");
++			}
++			return known.shader;
++		}
++	}
++	return Shader::None;
++}
++
++bool KnownByCode() {
++	return g_known_by_code.load(std::memory_order_acquire);
++}
++
+ Shader IdentifyShader(uint64_t code_address) {
+ 	const char* name = ShaderRegisteredName(code_address);
+-	if (name == nullptr || std::strncmp(name, "psr_", 4) != 0) {
++	if (name == nullptr) {
++		return IdentifyByCode(code_address);
++	}
++	if (std::strncmp(name, "psr_", 4) != 0) {
+ 		return Shader::None;
+ 	}
+ 	if (!g_generation_known.load(std::memory_order_acquire)) {
+@@ -218,11 +285,21 @@ Shader IdentifyShader(uint64_t code_address) {
+ 		g_generation_known.store(true, std::memory_order_release);
+ 		LOGF("Psr: library generation %s\n",
+ 		     generation == Generation::Base460   ? "Base460"
++		     : generation == Generation::Base515 && NewerTopLevelsNative()
++		         ? "Base515 (its top levels are built natively, its other shaders are emulated)"
+ 		     : generation == Generation::Base515 ? "Base515 (its shaders are emulated)"
+ 		                                         : "unknown (its shaders are emulated)");
+ 	}
+ 	const auto generation = g_generation.load(std::memory_order_acquire);
+ 	if (generation == Generation::Base515) {
++		// The newer library builds a top level with the same passes in the same order.
++		if (NewerTopLevelsNative()) {
++			for (const auto& entry: Names) {
++				if (IsTopLevelBuildShader(entry.shader) && entry.name == name) {
++					return entry.shader;
++				}
++			}
++		}
+ 		return Shader::Other;
+ 	}
+ 	if (generation != Generation::Base460) {
+@@ -244,6 +321,7 @@ void StopReplacement(const char* reason, const char* shader_name) {
+ 	if (!g_replacement_stopped.exchange(true, std::memory_order_acq_rel)) {
+ 		LOGF("Psr: %s (%s): its BVH builds and refits are emulated from now on\n", reason,
+ 		     shader_name != nullptr ? shader_name : "?");
++		std::fprintf(stderr, "[native-tree-build] stopped: %s (%s)\n", reason, shader_name != nullptr ? shader_name : "?");
+ 	}
+ }
+ 
+diff --git a/source/core/kyty/graphics/guest_gpu/psrShaders.h b/source/core/kyty/graphics/guest_gpu/psrShaders.h
+index ecd37edd63d00427ba7a2f988bdb281aab00cc2d..87d11763e7cf9c3493f959fbe58312c18944d170 100644
+--- a/source/core/kyty/graphics/guest_gpu/psrShaders.h
++++ b/source/core/kyty/graphics/guest_gpu/psrShaders.h
+@@ -67,6 +67,9 @@ enum class Generation : uint8_t {
+ 
+ [[nodiscard]] Shader IdentifyShader(uint64_t code_address);
+ 
++// The runtime gives no names, so a pass of the library that is not in the list looks like any other pass.
++[[nodiscard]] bool KnownByCode();
++
+ [[nodiscard]] uint64_t CodeFingerprint(std::span<const uint32_t> binary);
+ 
+ struct CodeMatch {
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/rayTracing.h b/source/core/kyty/graphics/host_gpu/renderer/rayTracing.h
+index a6062fe8a02d8c450fb41d0c978ebfdfd5938fbd..e7f01436e2442a42d3b90d214e505f11f9f9dd10 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/rayTracing.h
++++ b/source/core/kyty/graphics/host_gpu/renderer/rayTracing.h
+@@ -118,9 +118,15 @@ public:
+ 	enum class HleTlasFormat : uint32_t {
+ 		Base460,
+ 		Base252,
++		Base515,
+ 	};
++	// instance_offset: where the instances lie behind the header, for Base515 only. The others get a layout of our own.
+ 	void RecordHleTlas(const CommandRecorder& command, uint64_t input_va, uint32_t count,
+-	                   uint32_t stride, uint64_t header_va, HleTlasFormat format);
++	                   uint32_t stride, uint64_t header_va, HleTlasFormat format, uint32_t instance_offset = 0);
++	// The library of Base515 has written the header itself and keeps using it, so the native build fills in that layout.
++	// Returns the offset of the instances, 0 if this is not a header the build knows or if its tree has no room there.
++	[[nodiscard]] static uint32_t HleTlasGuestLayout(std::span<const uint32_t, 64> header, uint32_t count) noexcept;
++	[[nodiscard]] static uint32_t HleTlasNodes(uint32_t count) noexcept;
+ 	static constexpr uint32_t HleTlasMaxInstances = 4096;
+ 	static uint32_t HleTlasHeader(uint32_t count, HleTlasFormat format,
+ 	                              std::array<uint32_t, 32>& header) noexcept;
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/rayTracingSlots.cpp b/source/core/kyty/graphics/host_gpu/renderer/rayTracingSlots.cpp
+index 46499fa385ea543d5cdf7464951b1718d7e1913a..119ac09d3b0eef96dcd44977cfda8b3d132d7e1a 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/rayTracingSlots.cpp
++++ b/source/core/kyty/graphics/host_gpu/renderer/rayTracingSlots.cpp
+@@ -147,7 +147,7 @@ struct HleTlasPush {
+ 	uint32_t count;
+ 	uint32_t stride;
+ 	uint32_t format;
+-	uint32_t padding;
++	uint32_t instance_offset;
+ };
+ static_assert(sizeof(HleTlasPush) == 40);
+ 
+@@ -2076,17 +2076,30 @@ void RayTracing::ProcessReadback(Readback& readback) {
+ 	readback.tick = 0;
+ }
+ 
+-uint32_t RayTracing::HleTlasHeader(uint32_t count, HleTlasFormat format,
+-                                         std::array<uint32_t, 32>& header) noexcept {
+-	count          = std::min(count, HleTlasMaxInstances);
++uint32_t RayTracing::HleTlasNodes(uint32_t count) noexcept {
+ 	uint32_t nodes = 0;
+ 	for (uint32_t n = std::max((count + 3u) / 4u, 1u);; n = (n + 3u) / 4u) {
+ 		nodes += n;
+ 		if (n == 1u) {
+-			break;
++			return nodes;
+ 		}
+ 	}
+-	const uint32_t instance_offset = 256u + nodes * 128u;
++}
++
++uint32_t RayTracing::HleTlasGuestLayout(std::span<const uint32_t, 64> header, uint32_t count) noexcept {
++	constexpr uint32_t MaxOffset = 16u << 20u;
++	const uint32_t     instances = header[12];
++	const bool known = header[0] == 0x5f525350u && header[1] == 0x4c485642u && header[63] == 10u;
++	return known && header[13] == 0 && instances % 64u == 0 && instances <= MaxOffset &&
++	               instances >= 256u + HleTlasNodes(count) * 128u
++	           ? instances
++	           : 0u;
++}
++
++uint32_t RayTracing::HleTlasHeader(uint32_t count, HleTlasFormat format,
++                                         std::array<uint32_t, 32>& header) noexcept {
++	count                          = std::min(count, HleTlasMaxInstances);
++	const uint32_t instance_offset = 256u + HleTlasNodes(count) * 128u;
+ 	header                         = {};
+ 	header[0]                      = 0x5f525350u;
+ 	header[1]                      = 0x4c485642u;
+@@ -2109,7 +2122,7 @@ uint32_t RayTracing::HleTlasHeader(uint32_t count, HleTlasFormat format,
+ 
+ void RayTracing::RecordHleTlas(const CommandRecorder& command, uint64_t input_va,
+                                      uint32_t count, uint32_t stride, uint64_t header_va,
+-                                     HleTlasFormat format) {
++                                     HleTlasFormat format, uint32_t instance_offset) {
+ 	NoteGuestOperation();
+ 	if (!m_enabled || header_va == 0 || (count != 0 && input_va == 0)) {
+ 		return;
+@@ -2134,7 +2147,7 @@ void RayTracing::RecordHleTlas(const CommandRecorder& command, uint64_t input_va
+ 	                        count,
+ 	                        stride,
+ 	                        static_cast<uint32_t>(format),
+-	                        0};
++	                        instance_offset};
+ 	command.pushConstants(m_hle_tlas_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(push), &push);
+ 	command.dispatch(1, 1, 1);
+ 	MemoryBarrier(command, vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderWrite,
+diff --git a/source/core/kyty/graphics/host_gpu/shaders/hle_tlas.comp b/source/core/kyty/graphics/host_gpu/shaders/hle_tlas.comp
+index 63d8d7133fe461ac314ee994ea5a9485e48a9f23..71b0e9cd8b41182fc8c51af32895f2edadccc2be 100644
+--- a/source/core/kyty/graphics/host_gpu/shaders/hle_tlas.comp
++++ b/source/core/kyty/graphics/host_gpu/shaders/hle_tlas.comp
+@@ -12,10 +12,12 @@ layout(push_constant, std430) uniform Push {
+ 	uint     count;
+ 	uint     stride;
+ 	uint     format;
++	uint     instance_offset;
+ } pc;
+ 
+ const uint FORMAT_BASE460 = 0u;
+ const uint FORMAT_BASE252 = 1u;
++const uint FORMAT_BASE515 = 2u; // the header is the library's own, and stays as it is
+ 
+ const uint kMaxInstances = 4096u;
+ const uint kMaxNodes     = 1365u;
+@@ -103,6 +105,10 @@ InputRecord LoadInput(uint i) {
+ 	InputRecord r;
+ 	r.blas       = uint64_t(words[0]) | (uint64_t(words[1]) << 32);
+ 	r.flags_mask = words[2];
++	if (pc.format == FORMAT_BASE515 && words[22] != 0u) {
++		// An instance that is a box or another tree. No game is known to build one, and there is no shape to trace.
++		r.blas = 0;
++	}
+ 	r.user0      = words[3];
+ 	r.user1      = words[4];
+ 	for (uint c = 0; c < 3; c++) {
+@@ -132,13 +138,18 @@ void main() {
+ 			n = (n + 3u) / 4u;
+ 		}
+ 	}
+-	const uint     instance_offset = kHeaderSize + nodes_total * kNodeSize;
++	const uint     instance_offset = pc.format == FORMAT_BASE515 ? pc.instance_offset : kHeaderSize + nodes_total * kNodeSize;
+ 	const uint64_t instances       = pc.header_va + instance_offset;
+ 	for (uint i = lid; i < count; i += gl_WorkGroupSize.x) {
+ 		const InputRecord r = LoadInput(i);
+ 		vec3              lo = vec3(1e30), hi = vec3(-1e30);
+ 		uint              blas_flags = 0u;
+-		if (r.blas != 0) {
++		if (r.blas != 0 && pc.format == FORMAT_BASE515) {
++			const uvec2 xy = LoadGuestU32x2(r.blas + 152), zx = LoadGuestU32x2(r.blas + 160), yz = LoadGuestU32x2(r.blas + 168);
++			lo         = uintBitsToFloat(uvec3(xy, zx.x));
++			hi         = uintBitsToFloat(uvec3(zx.y, yz));
++			blas_flags = LoadGuestU32(r.blas + 24);
++		} else if (r.blas != 0) {
+ 			const BoxNode root = LoadBoxNode(r.blas, kBlasRoot);
+ 			for (uint c = 0; c < 4; c++) {
+ 				if (root.children[c] != kInvalidNode && all(lessThanEqual(root.lo[c], root.hi[c]))) {
+@@ -165,7 +176,8 @@ void main() {
+ 			world_lo -= abs(world_lo) * (1.0 / 2097152.0) + vec3(1.0 / 1048576.0);
+ 			world_hi += abs(world_hi) * (1.0 / 2097152.0) + vec3(1.0 / 1048576.0);
+ 		}
+-		InstanceBounds(i).lo = vec4(world_lo, 0.0);
++		// w: whether there is a shape at all. One the host does not know yet has no bounds, but it has to be found.
++		InstanceBounds(i).lo = vec4(world_lo, r.blas != 0 ? 1.0 : 0.0);
+ 		InstanceBounds(i).hi = vec4(world_hi, 0.0);
+ 		if (all(lessThanEqual(world_lo, world_hi))) {
+ 			const vec3 centre = (world_lo + world_hi) * 0.5;
+@@ -201,6 +213,12 @@ void main() {
+ 			if (alpha && (r.flags_mask & 1u) == 0) {
+ 				flags |= 0x2u;
+ 			}
++			if (pc.format == FORMAT_BASE515) {
++				const bool forced = (r.flags_mask & 3u) != 0;
++				flags = r.blas == 0 ? 0u
++				                    : (r.flags_mask & 0x3cfu) | (opaque ? 0x40u : 0u) | (alpha ? 0x80u : 0u) |
++				                          (opaque && !forced ? 0x1u : 0u) | (alpha && !forced ? 0x2u : 0u);
++			}
+ 			const uint64_t shifted = r.blas >> 3;
+ 			for (uint j = 0; j < 3; j++) {
+ 				StoreGuestU32x4(dst + j * 16, floatBitsToUint(vec4(w2o[0][j], w2o[1][j], w2o[2][j], w2o_t[j])));
+@@ -294,9 +312,11 @@ void main() {
+ 				if (l == 0) {
+ 					if (k < count) {
+ 						const uint instance = s_order[k];
+-						children[c]         = instance << 3;
+-						lo[c]               = InstanceBounds(instance).lo.xyz;
+-						hi[c]               = InstanceBounds(instance).hi.xyz;
++						if (pc.format != FORMAT_BASE515 || InstanceBounds(instance).lo.w != 0.0) {
++							children[c] = instance << 3;
++							lo[c]       = InstanceBounds(instance).lo.xyz;
++							hi[c]       = InstanceBounds(instance).hi.xyz;
++						}
+ 					}
+ 				} else if (k < s_keys_or_metadata[l - 1u]) {
+ 					const uint child_slot = s_keys_or_metadata[kLevelFirst + (l - 1u)] + k;
+@@ -326,7 +346,7 @@ void main() {
+ 		barrier();
+ 	}
+ 
+-	if (lid == 0) {
++	if (lid == 0 && pc.format != FORMAT_BASE515) {
+ 		const uint size = instance_offset + count * 128u;
+ 		if (pc.format == FORMAT_BASE252) {
+ 			StoreGuestU32x4(pc.header_va, uvec4(0x5f525350u, 0x4c485642u, 0xbbe6e938u, 0u));

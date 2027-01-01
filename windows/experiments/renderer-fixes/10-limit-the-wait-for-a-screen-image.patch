@@ -1,0 +1,72 @@
+diff --git a/source/core/kyty/graphics/presentation/window/swapchain.cpp b/source/core/kyty/graphics/presentation/window/swapchain.cpp
+index 44ccc31055b14d82ab38d400df71dba5bc49c17b..13ab4a88fd88949527d7529e41b706d5ef0c863a 100644
+--- a/source/core/kyty/graphics/presentation/window/swapchain.cpp
++++ b/source/core/kyty/graphics/presentation/window/swapchain.cpp
+@@ -26,6 +26,7 @@
+ #include <algorithm>
+ #include <array>
+ #include <atomic>
++#include <bit>
+ #include <chrono>
+ #include <condition_variable>
+ #include <cstdio>
+@@ -250,7 +251,7 @@ void Presenter::Frame::Clear(CommandBuffer& command_buffer, const vk::ClearColor
+ 
+ class Swapchain final {
+ public:
+-	enum class Status : uint8_t { Success, Recreate, SurfaceLost };
++	enum class Status : uint8_t { Success, Recreate, SurfaceLost, ImageUnavailable };
+ 
+ 	explicit Swapchain(WindowContext& window): m_window(window) {}
+ 	~Swapchain();
+@@ -656,13 +657,36 @@ bool Swapchain::NeedsResize() const {
+ 	       m_window_extent.height != m_window.graphic_ctx.screen_height;
+ }
+ 
++// How long a frame waits for a free image to draw the window with. Windows can hold back all of them,
++// and a wait without a limit then stops the whole game. KYTY_PRESENT_ACQUIRE_TIMEOUT_MS sets another
++// limit, 0 none.
++static uint64_t AcquireTimeoutNs() {
++	static const uint64_t timeout = [] {
++		const char*    value = std::getenv("KYTY_PRESENT_ACQUIRE_TIMEOUT_MS");
++		const uint64_t ms    = value == nullptr || *value == '\0' ? 250u : std::strtoull(value, nullptr, 10);
++		return ms == 0 ? std::numeric_limits<uint64_t>::max() : ms * 1'000'000u;
++	}();
++	return timeout;
++}
++
+ Swapchain::Status Swapchain::AcquireNextImage(CommandScheduler& scheduler) {
+ 	scheduler.Wait(m_image_acquired_ticks[m_frame_index]);
+ 	const auto result = m_window.graphic_ctx.device.acquireNextImageKHR(
+-	    m_handle, std::numeric_limits<uint64_t>::max(), m_image_acquired[m_frame_index], nullptr,
+-	    &m_image_index);
++	    m_handle, AcquireTimeoutNs(), m_image_acquired[m_frame_index], nullptr, &m_image_index);
+ 	switch (result) {
+ 		case vk::Result::eSuccess: break;
++		case vk::Result::eTimeout:
++		case vk::Result::eNotReady: {
++			static std::atomic<uint64_t> dropped {0};
++			if (const auto count = dropped.fetch_add(1, std::memory_order_relaxed) + 1; std::has_single_bit(count)) {
++				std::fprintf(stderr,
++				             "[present] no free window image within %llu ms, %llu frame(s) not shown so far; the next "
++				             "frame tries again\n",
++				             static_cast<unsigned long long>(AcquireTimeoutNs() / 1'000'000u),
++				             static_cast<unsigned long long>(count));
++			}
++			return Status::ImageUnavailable;
++		}
+ 		case vk::Result::eSuboptimalKHR:
+ 			LOGF("vkAcquireNextImageKHR returned vk::Result::eSuboptimalKHR\n");
+ 			return Status::Recreate;
+@@ -1844,6 +1868,11 @@ void Presenter::Impl::Present() {
+ 			return swapchain.AcquireNextImage(present_scheduler);
+ 		}();
+ 		const auto time_acquired = timed ? PresentTimingNow() : 0;
++		if (status == Swapchain::Status::ImageUnavailable) {
++			// Nothing was acquired and nothing will signal the semaphore, so the next frame can use it.
++			Common::DebugCounters::Add(Counter::DroppedPresents);
++			return;
++		}
+ 		if (status != Swapchain::Status::Success) {
+ 			RecoverSwapchain(status);
+ 			continue;

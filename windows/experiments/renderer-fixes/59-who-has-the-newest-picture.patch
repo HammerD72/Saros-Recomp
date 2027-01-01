@@ -1,0 +1,216 @@
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.cpp b/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.cpp
+index 42a75158b2b124bdc054a117610e95beb22f1c07..dbd16fe6938b2394363464415a0e57798bb9ec5f 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.cpp
++++ b/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.cpp
+@@ -3502,19 +3502,22 @@ bool BufferCache::StartReadbackQueueRead(const Buffer& buffer, uint64_t vaddr, u
+ 				return;
+ 			}
+ 			uint64_t latest       = m_device_address_tick;
++			uint64_t page_tick    = 0;
+ 			bool     page_unknown = false;
+ 			m_gpu_modified_ranges.ForEachInRange(page, TRACKER_PAGE_SIZE,
+ 			                                     [&](uint64_t start, uint64_t finish) {
+ 				                                     const auto tick = m_write_ticks.Latest(start, finish);
+ 				                                     page_unknown |= tick == UINT64_MAX;
+-				                                     latest = std::max(latest, tick);
++				                                     latest    = std::max(latest, tick);
++				                                     page_tick = std::max(page_tick, tick);
+ 				                                     for (const auto& [pending, bytes]: m_pending_writes) {
+ 					                                     page_unknown |=
+ 					                                         pending < finish && start < pending + bytes;
+ 				                                     }
+ 			                                     });
+ 			if (page_unknown || latest >= current_tick ||
+-			    (latest > needed && !m_scheduler.IsFree(latest))) {
++			    (latest > needed && !m_scheduler.IsFree(latest)) ||
++			    m_texture_cache.IsStoredPicture(page, TRACKER_PAGE_SIZE, page_tick)) {
+ 				return;
+ 			}
+ 			auto& follower = read.followers.emplace_back();
+@@ -4464,6 +4467,9 @@ uint64_t BufferCache::ReadAheadSize(const Buffer& buffer, uint64_t vaddr, uint64
+ 			continue;
+ 		}
+ 		const auto tick = latest_write(cursor, cursor + TRACKER_PAGE_SIZE);
++		if (m_texture_cache.IsStoredPicture(cursor, TRACKER_PAGE_SIZE, tick)) {
++			break;
++		}
+ 		if (tick == 0 || (ready && cursor >= faulting_end + MaxReadAhead && tick > known)) {
+ 			break;
+ 		}
+@@ -5688,6 +5694,13 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferForImage(uint64_t vaddr, u
+ 			}
+ 		}
+ #endif
++		if (guest_bytes && host_copies != nullptr && GuestGpu::IsGpuThread() && host_copies->HasPendingGuestWrites()) {
++			// A fill of this memory may still wait in the queue of the thread that copies.
++			const void* const view = Libs::LibKernel::Memory::FindBackingPointer(vaddr, size);
++			if (view == nullptr || host_copies->MayWriteTo(view, size)) {
++				host_copies->WaitGuestWrites();
++			}
++		}
+ 		const void* backing = nullptr;
+ 		bool        by_runs = false;
+ #ifdef _WIN32
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp b/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp
+index 98d659bc2fd612c56fbad9b54f9bd646d2120bf4..e0a8d7e1074c9a7ba9bbbc8ec4c112ad9d6bba25 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp
++++ b/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp
+@@ -2328,8 +2328,9 @@ void TextureCache::InitializeImage(ImageId id, RefreshSite site, const MetadataC
+ 			             unsigned(PartialDirtyCandidate(image)), info.tiled_slice_stride);
+ 		}
+ #endif
+-		const auto written_back = TakeWrittenBack(image.info.data);
++		const auto written_back = FindWrittenBack(image.info.data);
+ 		if (written_back) {
++			image.may_be_recorded = true;
+ 			// m_lock is held here. No completion waits for it (InvalidateFromCompletion), so this wait ends.
+ 			m_scheduler.Wait(*written_back);
+ 			m_scheduler.WaitPriorityOperations(*written_back);
+@@ -4372,6 +4373,11 @@ void TextureCache::CommitGpuWrite(Image& image) {
+ 	image.RefreshComplete();
+ 	image.MarkGpuModified();
+ 	image.overwritten.reset();
++	if (image.may_be_recorded) {
++		// From here on guest memory has an older picture.
++		image.may_be_recorded = false;
++		ForgetWrittenBack(image.info.data.address, image.info.data.size, false);
++	}
+ }
+ 
+ static bool StencilFillHeldPlaneOnly() {
+@@ -5147,34 +5153,53 @@ void TextureCache::NoteWrittenBack(const WriteBack& write_back) {
+ 	}
+ 	m_written_back.push_back(write_back);
+ 	m_has_written_back.store(true, std::memory_order_release);
++	ForEachImageInRegion(write_back.range.address, write_back.range.size,
++	                     [](ImageId, Image& image) { image.may_be_recorded = true; });
+ }
+ 
+-// covered_ok: the range may be wider than what was written (the extent of a buffer descriptor), so one that covers a
+-// record whole says nothing about the bytes it changed.
++// covered_ok: the range may be wider than what was written (the extent of a buffer descriptor), so one that reaches past the
++// end of the picture says nothing about the bytes it changed. That holds only until an image has been loaded by the record. And one
++// that starts with the picture is meant for it while an image is there: that image counts as changed and is loaded from the buffer.
+ void TextureCache::ForgetWrittenBack(uint64_t address, uint64_t size, bool covered_ok) {
+ 	if (m_written_back.empty()) {
+ 		return;
+ 	}
+ 	std::erase_if(m_written_back, [&](const WriteBack& record) {
+-		const auto& range  = record.range;
+-		const bool  hits   = range.address < address + size && address < range.End();
+-		const bool  covers = address <= range.address && address + size >= range.End();
+-		return hits && !(covered_ok && covers);
++		const auto& range = record.range;
++		if (range.address >= address + size || address >= range.End()) {
++			return false;
++		}
++		if (!covered_ok || record.loaded || address > range.address || address + size <= range.End()) {
++			return true;
++		}
++		bool has_image = false;
++		if (address == range.address) {
++			ForEachImageWithAddress(address, [&](ImageId, const Image&) { has_image = true; });
++		}
++		return has_image;
+ 	});
+ 	m_has_written_back.store(!m_written_back.empty(), std::memory_order_release);
+ }
+ 
+-std::optional<uint64_t> TextureCache::TakeWrittenBack(const GuestRange& range) {
++std::optional<uint64_t> TextureCache::FindWrittenBack(const GuestRange& range) {
+ 	const auto record = std::ranges::find_if(m_written_back, [&](const WriteBack& entry) {
+ 		return entry.range.address <= range.address && range.End() <= entry.range.End();
+ 	});
+ 	if (record == m_written_back.end()) {
+ 		return std::nullopt;
+ 	}
+-	const auto tick = record->tick;
+-	m_written_back.erase(record);
+-	m_has_written_back.store(!m_written_back.empty(), std::memory_order_release);
+-	return tick;
++	record->loaded = true;
++	return record->tick;
++}
++
++bool TextureCache::IsStoredPicture(uint64_t address, uint64_t size, uint64_t written) {
++	if (!m_has_written_back.load(std::memory_order_acquire)) {
++		return false;
++	}
++	std::scoped_lock lock {m_lock};
++	return std::ranges::any_of(m_written_back, [&](const WriteBack& record) {
++		return record.tick >= written && record.range.address < address + size && address < record.range.End();
++	});
+ }
+ 
+ uint64_t TextureCache::WriteBackTick(uint64_t address, uint64_t size) {
+@@ -5301,8 +5326,10 @@ void TextureCache::NotePlaneChanged(const Image& image) {
+ void TextureCache::InvalidateMemoryFromGPU(uint64_t address, uint64_t size, BufferModSource source) {
+ 	LeaveToNewerWrite(address, size, source);
+ 	std::scoped_lock lock {m_lock};
++	// A write through an address is noted by the pages that were really written.
+ 	ForgetWrittenBack(address, size,
+-	                  source != BufferModSource::FillBuffer && source != BufferModSource::CopyBuffer);
++	                  source != BufferModSource::FillBuffer && source != BufferModSource::CopyBuffer &&
++	                      source != BufferModSource::IndirectWrite);
+ 	const bool detail = SarosGpuDetailFrame(m_scheduler.Context(), true);
+ 	ForEachImageInRegion(address, size, [&](ImageId, Image& image) {
+ 		if (image.info.data.address != address) {
+@@ -5787,6 +5814,7 @@ void TextureCache::RunGarbageCollector() {
+ 					continue;
+ 				}
+ 				m_gc_write_back_credit -= size;
++				owner->ClearGpuModified(); // guest memory has the picture: not a target that was thrown away
+ 			}
+ 			--deletions;
+ 			m_gc_freed++;
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.h b/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.h
+index 5d16b58ae3ef1fdd9dd8a944a5108b6ce1f83644..6d83996629fde9257f7f512ef606fe87c4570114 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.h
++++ b/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.h
+@@ -127,6 +127,8 @@ public:
+ 	}
+ 	void PollFloatingImages();
+ 	void               FlushLazyReadback(uint64_t address, uint64_t size);
++	// The GPU drew a picture there and it was stored in guest memory, not before `written`, the tick of the last buffer write.
++	[[nodiscard]] bool IsStoredPicture(uint64_t address, uint64_t size, uint64_t written);
+ 	void               InvalidateMemoryFromGPU(uint64_t address, uint64_t size,
+ 	                                           BufferModSource source = BufferModSource::StorageBuffer);
+ 	// A shader writes this range through a raw buffer of its table. Images are not told, as before, but none may start
+@@ -275,6 +277,7 @@ private:
+ 	struct WriteBack {
+ 		GuestRange range;
+ 		uint64_t   tick;
++		bool       loaded = false; // an image has been loaded by this record
+ 		bool       operator==(const WriteBack&) const = default;
+ 	};
+ 	// An image on its way back to guest memory. `mutex` is held while the memory is written.
+@@ -558,14 +561,15 @@ private:
+ 	std::vector<std::shared_ptr<PendingWriteBack>>    m_write_backs;
+ 	std::atomic<uint32_t>                             m_write_back_count {0};
+ 	// Guest memory an image write-back stored, with no buffer write recorded over it since (under m_lock). An image
+-	// created there starts from those bytes: a buffer over them keeps what it had before the image was rendered.
++	// created there starts from those bytes: a buffer over them keeps what it had before the image was rendered. The record stays
++	// until something newer is known, so that the picture can go and come back more than once.
+ 	static constexpr size_t                           MaxWrittenBack = 256;
+ 	std::vector<WriteBack>                            m_written_back;
+ 	std::atomic<bool>                                 m_has_written_back {false};
+ 	void                                              NoteWrittenBack(const WriteBack& write_back);
+ 	static void NoteOverwritten(Image& image, uint64_t address, uint64_t size, BufferModSource source);
+ 	void                    ForgetWrittenBack(uint64_t address, uint64_t size, bool covered_ok);
+-	std::optional<uint64_t> TakeWrittenBack(const GuestRange& range);
++	std::optional<uint64_t> FindWrittenBack(const GuestRange& range);
+ 	std::unordered_set<uint64_t>                      m_readback_consumers;
+ 	std::atomic<uint32_t>                             m_lazy_images {0};
+ 	struct FloatingImage {
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/image/image.h b/source/core/kyty/graphics/host_gpu/renderer/image/image.h
+index 93be669744cf7f306b665491509d0ce166434a64..95d26c07a20ce7d55896e1e9ae444d3a00c3a781 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/image/image.h
++++ b/source/core/kyty/graphics/host_gpu/renderer/image/image.h
+@@ -362,6 +362,7 @@ public:
+ 	bool             partial_candidate = false;
+ 	ImageId          depth_id {};
+ 	uint64_t         write_count        = 0;
++	bool             may_be_recorded    = true; // guest memory may count as holding this picture (TextureCache::m_written_back)
+ 	uint64_t         candidate_clear_key = 0;
+ 	// For looks of the table of all textures that leave the metadata alone (TextureCache::MaterializeColorClear): the clear codes
+ 	// that they knew and put into the image, and write_count after the last one. With another count the GPU has written the image

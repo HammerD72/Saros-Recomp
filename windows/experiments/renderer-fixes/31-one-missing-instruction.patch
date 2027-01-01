@@ -1,0 +1,57 @@
+diff --git a/source/core/kyty/graphics/shader/recompiler/frontend/decode/ShaderDecoder.h b/source/core/kyty/graphics/shader/recompiler/frontend/decode/ShaderDecoder.h
+index 754e9f942ce9a1424a18251d4c4c498bce8a41fb..b87e9f59c4efe2a93d3b1640f7bde19250de792b 100644
+--- a/source/core/kyty/graphics/shader/recompiler/frontend/decode/ShaderDecoder.h
++++ b/source/core/kyty/graphics/shader/recompiler/frontend/decode/ShaderDecoder.h
+@@ -478,6 +478,7 @@ enum class Opcode {
+ 	V_CMPX_LE_F16,
+ 	V_CMPX_GT_F16,
+ 	V_CMPX_GE_F16,
++	V_CMPX_NGE_F16,
+ 	V_CMPX_NGT_F16,
+ 	V_CMPX_NLE_F16,
+ 	V_CMPX_NEQ_F16,
+diff --git a/source/core/kyty/graphics/shader/recompiler/frontend/decode/VectorAluOps.cpp b/source/core/kyty/graphics/shader/recompiler/frontend/decode/VectorAluOps.cpp
+index 76ab5b8f5cdba3764f57c42e939106c975c51ec1..6e8bec2aa7a364c3017b8665e6ed57efe88e5713 100644
+--- a/source/core/kyty/graphics/shader/recompiler/frontend/decode/VectorAluOps.cpp
++++ b/source/core/kyty/graphics/shader/recompiler/frontend/decode/VectorAluOps.cpp
+@@ -239,9 +239,9 @@ constexpr VopcOpcodeInfo VOPC_OPCODE_LIST[] = {
+     {0xedu, Opcode::V_CMP_NEQ_F16},        {0xeeu, Opcode::V_CMP_NLT_F16},
+     {0xd9u, Opcode::V_CMPX_LT_F16},        {0xdau, Opcode::V_CMPX_EQ_F16},
+     {0xdbu, Opcode::V_CMPX_LE_F16},        {0xdcu, Opcode::V_CMPX_GT_F16},
+-    {0xdeu, Opcode::V_CMPX_GE_F16},        {0xfbu, Opcode::V_CMPX_NGT_F16},
+-    {0xfcu, Opcode::V_CMPX_NLE_F16},       {0xfdu, Opcode::V_CMPX_NEQ_F16},
+-    {0xfeu, Opcode::V_CMPX_NLT_F16},
++    {0xdeu, Opcode::V_CMPX_GE_F16},        {0xf9u, Opcode::V_CMPX_NGE_F16},
++    {0xfbu, Opcode::V_CMPX_NGT_F16},       {0xfcu, Opcode::V_CMPX_NLE_F16},
++    {0xfdu, Opcode::V_CMPX_NEQ_F16},       {0xfeu, Opcode::V_CMPX_NLT_F16},
+ };
+ 
+ constexpr auto VOPC_OPS = Detail::MakeOpcodeTable<0x100>(VOPC_OPCODE_LIST);
+@@ -913,6 +913,7 @@ bool IsVopcFloatCompareOpcode(Opcode opcode) {
+ 		case Opcode::V_CMPX_LE_F16:
+ 		case Opcode::V_CMPX_GT_F16:
+ 		case Opcode::V_CMPX_GE_F16:
++		case Opcode::V_CMPX_NGE_F16:
+ 		case Opcode::V_CMPX_NGT_F16:
+ 		case Opcode::V_CMPX_NLE_F16:
+ 		case Opcode::V_CMPX_NEQ_F16:
+@@ -1547,6 +1548,7 @@ bool IsVopcCompareExec(Opcode opcode) {
+ 		case Opcode::V_CMPX_LE_F16:
+ 		case Opcode::V_CMPX_GT_F16:
+ 		case Opcode::V_CMPX_GE_F16:
++		case Opcode::V_CMPX_NGE_F16:
+ 		case Opcode::V_CMPX_NGT_F16:
+ 		case Opcode::V_CMPX_NLE_F16:
+ 		case Opcode::V_CMPX_NEQ_F16:
+diff --git a/source/core/kyty/graphics/shader/recompiler/frontend/translate/Vector.cpp b/source/core/kyty/graphics/shader/recompiler/frontend/translate/Vector.cpp
+index 499ab9495de1ed3a4a09fd23b6f95b3bdbeb5295..3a0892a70daf488f3de71880aa747852041a00d6 100644
+--- a/source/core/kyty/graphics/shader/recompiler/frontend/translate/Vector.cpp
++++ b/source/core/kyty/graphics/shader/recompiler/frontend/translate/Vector.cpp
+@@ -303,6 +303,7 @@ void Translator::EmitVector(const Decoder::Instruction& inst) {
+ 			EmitFloatCompare(inst, IR::ValueOpcode::FPOrdLessThanEqual32, true);
+ 			return;
+ 		case O::V_CMP_NGE_F16:
++		case O::V_CMPX_NGE_F16:
+ 			EmitFloatCompare(inst, IR::ValueOpcode::FPUnordLessThan32, true);
+ 			return;
+ 		case O::V_CMP_NGT_F16:

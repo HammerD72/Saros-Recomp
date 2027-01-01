@@ -1,0 +1,72 @@
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp b/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp
+index 1299299d76d0b39b16ed549eace9a9879484cea8..7845d4985f8beb01634ebe9cb233006eb8b413ee 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp
++++ b/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp
+@@ -5524,7 +5524,17 @@ bool TextureCache::InvalidateFromCompletion(uint64_t address, uint64_t size) {
+ 	return true;
+ }
+ 
+-bool TextureCache::InvalidateLocked(uint64_t address, uint64_t size) {
++void TextureCache::InvalidateLateBytes(uint64_t address, uint64_t size) {
++	ImagePageTable::PageRange pages {};
++	if (ImagePageTable::TryGetPageRange(address, size, pages) &&
++	    !m_registered_pages.Any(pages.first, pages.last_exclusive)) {
++		return;
++	}
++	std::scoped_lock lock {m_lock};
++	(void)InvalidateLocked(address, size, true);
++}
++
++bool TextureCache::InvalidateLocked(uint64_t address, uint64_t size, bool spare_drawn) {
+ 	const auto page_begin = Common::AlignDown(address, TRACKER_PAGE_SIZE);
+ 	const auto page_end   = Common::AlignUp(address + size, TRACKER_PAGE_SIZE);
+ 	Common::SmallVector<ImageId, 8> image_ids;
+@@ -5532,6 +5542,13 @@ bool TextureCache::InvalidateLocked(uint64_t address, uint64_t size) {
+ 	                     [&](ImageId id, Image&) { image_ids.push_back(id); });
+ 	for (const auto id: image_ids) {
+ 		auto& owner = m_slot_images[id];
++		if (spare_drawn && !owner.IsDefinitelyCpuDirty()) {
++			// A stencil plane shares the native image of its depth image, and draws only mark that one.
++			const auto* depth = owner.depth_id ? m_slot_images.try_get(owner.depth_id) : nullptr;
++			if (owner.IsGpuModified() || (depth != nullptr && depth->IsGpuModified())) {
++				continue;
++			}
++		}
+ 		if (owner.Overlaps(address, size)) {
+ 			if (TryInvalidatePartial(owner, address, size, PartialDirtyGranule)) {
+ 				continue;
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.h b/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.h
+index f9ff4e89ab279e103a57a7a0256ab6b268de6c02..5d16b58ae3ef1fdd9dd8a944a5108b6ce1f83644 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.h
++++ b/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.h
+@@ -111,6 +111,8 @@ public:
+ 	                                        uint32_t packed_clear);
+ 	[[nodiscard]] bool TryFillZeroImage(CommandBuffer& command, uint64_t address, uint64_t size);
+ 	bool               InvalidateMemory(uint64_t address, uint64_t size);
++	// The bytes came late, without anybody noticing. Images the GPU has drawn into since they were loaded are newer and stay.
++	void               InvalidateLateBytes(uint64_t address, uint64_t size);
+ 	// The execution thread calls this before the first operation of every submission and after every register
+ 	// wait of the command processor: resources that are compared instead of watched are compared then.
+ 	void                   BeginSubmission() noexcept { ++m_submission_epoch; }
+@@ -525,7 +527,7 @@ private:
+ 	void               DisarmLazyReadback(Image& image);
+ 	void               FlushLazyImages(std::span<const std::pair<ImageId, uint64_t>> images);
+ 	[[nodiscard]] static bool ReadbackArmedIn(const Image& image, uint64_t address, uint64_t size) noexcept;
+-	[[nodiscard]] bool        InvalidateLocked(uint64_t address, uint64_t size);
++	[[nodiscard]] bool        InvalidateLocked(uint64_t address, uint64_t size, bool spare_drawn = false);
+ 	[[nodiscard]] bool        InvalidateFromCompletion(uint64_t address, uint64_t size);
+ 	[[nodiscard]] static uint64_t ReadbackConsumerKey(const ImageInfo& info) noexcept;
+ 	void                      NoteDiscardedTarget(ImageId id, const Image& image);
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/renderContext.cpp b/source/core/kyty/graphics/host_gpu/renderer/renderContext.cpp
+index db3c1cca1c05f45f902ade9f02849136c19d6a46..6f8eb560a91c63316833226d0f3cabb527aa176a 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/renderContext.cpp
++++ b/source/core/kyty/graphics/host_gpu/renderer/renderContext.cpp
+@@ -394,7 +394,7 @@ void RenderContext::ChangedUnnoticed(uint64_t vaddr, uint64_t size) {
+ 		return;
+ 	}
+ 	m_buffer_cache.InvalidateUnlessGpuModified(vaddr, size);
+-	m_texture_cache.InvalidateMemory(vaddr, size);
++	m_texture_cache.InvalidateLateBytes(vaddr, size);
+ 	m_image_heap.InvalidateMemory(vaddr, size);
+ 	m_strict_watch.InvalidateMemory(vaddr, size);
+ }

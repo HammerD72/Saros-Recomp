@@ -1,0 +1,86 @@
+diff --git a/source/core/kyty/graphics/host_gpu/memoryTracker.h b/source/core/kyty/graphics/host_gpu/memoryTracker.h
+index cd7f6218e3655e7332ba0825fdfd40cfdcb65f35..8dad1ab20df20e38a38b06745956a1f3cd47be89 100644
+--- a/source/core/kyty/graphics/host_gpu/memoryTracker.h
++++ b/source/core/kyty/graphics/host_gpu/memoryTracker.h
+@@ -110,6 +110,12 @@ public:
+ 			manager->MarkCpuDirtyUnlessGpuDirty(offset, bytes);
+ 		});
+ 	}
++	void MarkRegionAsCpuModifiedUnlessGpuWrites(uint64_t vaddr, uint64_t size) noexcept {
++		Iterate<false>(vaddr, size, [](RegionManager* manager, uint64_t offset, uint64_t bytes) {
++			std::scoped_lock lock(manager->lock);
++			manager->MarkCpuDirtyUnlessGpuWrites(offset, bytes);
++		});
++	}
+ #if KYTY_BUILD == KYTY_BUILD_DEBUG
+ 	void ValidateGpuDirtyPages(const RangeSet& dirty, uint64_t vaddr, uint64_t size,
+ 	                           const char* operation) const noexcept;
+diff --git a/source/core/kyty/graphics/host_gpu/regionManager.h b/source/core/kyty/graphics/host_gpu/regionManager.h
+index 004613b79fd194883d0024f7b0f85d71a583ef79..7b84e3329ee775efcf680a5781230155188c78ef 100644
+--- a/source/core/kyty/graphics/host_gpu/regionManager.h
++++ b/source/core/kyty/graphics/host_gpu/regionManager.h
+@@ -532,6 +532,21 @@ public:
+ 		}
+ 	}
+ 
++	// For bytes that the renderer itself has stored. Pages that the GPU has ever written through a buffer or an address keep what it
++	// has, as in RC3. A picture that is long out of use can be stored over results that the game has read back already, and a
++	// write through an address is noted only a frame later: on a page that counts as written by the game the note would be lost.
++	void MarkCpuDirtyUnlessGpuWrites(uint64_t offset, uint64_t size) {
++		const auto [start, end] = GetPageRange(offset, size);
++		auto pages              = m_gpu_dirty.ComplementRange(start, end);
++		if (SpareNotedPages()) {
++			const RegionBits written(m_gpu_written, start, end);
++			pages &= ~written;
++		}
++		for (const auto [first, last]: pages) {
++			ChangeState<DirtySource::Cpu, true>(first * TRACKER_PAGE_SIZE, (last - first) * TRACKER_PAGE_SIZE);
++		}
++	}
++
+ 	template <DirtySource source, bool clear, typename Func>
+ 	void ForEachModifiedRange(uint64_t offset, uint64_t size, Func&& func) {
+ 		const auto [start, end] = GetPageRange(offset, size);
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.cpp b/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.cpp
+index 757a1eba02369b2842129f8f31995822a8ef88e2..42a75158b2b124bdc054a117610e95beb22f1c07 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.cpp
++++ b/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.cpp
+@@ -1186,6 +1186,12 @@ void BufferCache::InvalidateUnlessGpuModified(uint64_t vaddr, uint64_t size) noe
+ 	}
+ }
+ 
++void BufferCache::InvalidateStored(uint64_t vaddr, uint64_t size) noexcept {
++	if (GuestRange {vaddr, size}.Valid()) {
++		m_memory_tracker.MarkRegionAsCpuModifiedUnlessGpuWrites(vaddr, size);
++	}
++}
++
+ static bool WriteFaultBlocks() {
+ 	static const bool on = [] {
+ 		const char* value = std::getenv("KYTY_WRITE_FAULT_BLOCKS");
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.h b/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.h
+index ccfca5c0c7581ddedb35fa253f6e1ec446023296..3e31f01005fe248988901d8d7a7b5353b267f742 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.h
++++ b/source/core/kyty/graphics/host_gpu/renderer/cache/bufferCache.h
+@@ -169,6 +169,8 @@ public:
+ 	uint64_t               DropFreedRange(uint64_t vaddr, uint64_t size, bool read_back, FreeBlocksQuery free_blocks,
+ 	                                      FreeBlockSplits* splits);
+ 	void                   InvalidateUnlessGpuModified(uint64_t vaddr, uint64_t size) noexcept;
++	// The renderer has stored a picture there.
++	void                   InvalidateStored(uint64_t vaddr, uint64_t size) noexcept;
+ 	void                   ReadMemory(uint64_t vaddr, uint64_t size, bool is_write = false,
+ 	                                  bool guest_fault = false);
+ 	void                   ReadCommandMemory(uint64_t vaddr, uint64_t size);
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp b/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp
+index 7845d4985f8beb01634ebe9cb233006eb8b413ee..98d659bc2fd612c56fbad9b54f9bd646d2120bf4 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp
++++ b/source/core/kyty/graphics/host_gpu/renderer/cache/textureCache.cpp
+@@ -5096,7 +5096,7 @@ bool TextureCache::DownloadImageMemory(ImageId id) {
+ 		    // The memory has new contents. A buffer that holds a copy of it has to load it again.
+ 		    if (WriteBackMarksPages()) {
+ 			    written.ForEach([&](uint64_t begin, uint64_t end) {
+-				    m_buffer_cache.InvalidateUnlessGpuModified(begin, end - begin);
++				    m_buffer_cache.InvalidateStored(begin, end - begin);
+ 			    });
+ 		    }
+ #else

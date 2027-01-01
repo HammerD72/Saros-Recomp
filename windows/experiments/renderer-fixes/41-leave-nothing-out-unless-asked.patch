@@ -1,0 +1,174 @@
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/renderCompute.cpp b/source/core/kyty/graphics/host_gpu/renderer/renderCompute.cpp
+index 75aad457c61ad36ecebfdc63044eab8e23e270ff..08f8ee2dc2fce9cb2bd23894c5ea10b7a427fb90 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/renderCompute.cpp
++++ b/source/core/kyty/graphics/host_gpu/renderer/renderCompute.cpp
+@@ -29,9 +29,11 @@
+ #include "graphics/host_gpu/renderer/nativeComputeCheck.h"
+ #include "graphics/host_gpu/renderer/sortCountPlan.h"
+ #include "graphics/host_gpu/vulkanCommon.h"
++#include "graphics/shader/recompiler/frontend/decode/ShaderDecoder.h"
+ #include "graphics/shader/recompiler/ir/ShaderIR.h"
+ #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
+ #include "graphics/shader/shader.h"
++#include "graphics/shader/shaderCompiler.h"
+ #include "kernel/eventQueue.h"
+ #include "kernel/memory.h"
+ #include "loader/demonsSoulsTitle.h"
+@@ -54,16 +56,20 @@
+ 
+ namespace Libs::Graphics {
+ 
+-// KYTY_ASYNC_COMPUTE (default 1): a particle simulation whose program is not translated or whose pipeline is not
+-// compiled yet is left out of the frame while the background workers do that. Waiting stops every frame for the
++// KYTY_ASYNC_COMPUTE=1 (it was the default): a particle simulation whose program is not translated or whose pipeline
++// is not compiled yet is left out of the frame while the background workers do that. Waiting stops every frame for the
+ // 0.1 to 0.9 s the translation and the 0.2 to 2 s the driver need for such a shader, the first time an effect is
+ // seen (a weapon fired, the shield raised). Left out, its buffers keep what they held, the instance count it
+ // would have written stays where it was, and the effect starts a moment late that one time.
+ //
++// But an effect can create all its particles in its first frame and then only keep them, like the laser gate in the
++// prologue of Saros. With that frame left out it never shows. So nothing is left out any more unless this is set.
++//
+ // What is taken for a particle simulation: one row of 64 threads, a program of at least
+ // KYTY_ASYNC_COMPUTE_WORDS guest code words (default 1024; the clears and copies with the same thread row are a
+ // few dozen), and once it is translated: six times that in SPIR-V words, buffers written, one of them with
+-// atomic operations (the count of live particles), no image written.
++// atomic operations (the count of live particles), no image written. Its instructions decide between a simulation
++// and the other work that looks like this from outside (SimulatesParticles).
+ //
+ // Before a program is translated nothing but its thread row and its size is known, so a large step that is done
+ // once could be left out with the simulations in its first frame. The dispatches of a shader's first two frames
+@@ -71,15 +77,58 @@ namespace Libs::Graphics {
+ // the program decides (RenderExecutor::RunLeftOutDispatches): a simulation whose effect ended is dropped; anything
+ // else has its kept dispatches run then, late by the time its translation took. A simulation is never run late:
+ // its buffers may belong to something else by then.
+-// 2 takes every thread row; 0 waits as before.
++// 2 takes every thread row; 3 any program with an atomic operation, the first rule; 0, the default, waits.
+ static uint32_t AsyncComputeMode() {
+ 	static const uint32_t mode = [] {
+ 		const char* value = std::getenv("KYTY_ASYNC_COMPUTE");
+-		return value == nullptr ? 1u : static_cast<uint32_t>(std::strtoul(value, nullptr, 10));
++		return value == nullptr ? 0u : static_cast<uint32_t>(std::strtoul(value, nullptr, 10));
+ 	}();
+ 	return mode;
+ }
+ 
++// A simulation counts its living particles with atomic additions and stores each of them at the place that its addition
++// returned: such additions, more plain stores than additions, and no other atomic operation but an exchange. The first rule
++// took any atomic operation for that count. So it also took the two programs that unpack the geometry pages of Nanite (they
++// write bits, with AND and OR): the pages of a level's first upload were dropped. Walls were missing for the rest of the
++// session, or came and went with the distance, because only the coarse steps are uploaded then. The programs that find the
++// visible clusters were taken as well, and nothing of the scenery was drawn until they were compiled.
++static bool SimulatesParticles(const HW::ComputeShaderInfo& cs_regs) {
++	if (AsyncComputeMode() == 3) return true;
++	static std::mutex                         mutex;
++	static std::unordered_map<uint64_t, bool> known; // by the hash of the program
++	ShaderComputeInputInfo                    info {};
++	const auto                                params = PrepareProgram(cs_regs, info);
++	{
++		const std::lock_guard lock(mutex);
++		if (const auto found = known.find(params.hash); found != known.end()) return found->second;
++	}
++	using ShaderRecompiler::Decoder::Opcode;
++	ShaderRecompiler::Decoder::Program program;
++	ShaderRecompiler::Decoder::DecodeProgram(params.code, program);
++	uint32_t places = 0, stores = 0, others = 0;
++	for (const auto& inst: program.instructions) {
++		const auto op = inst.opcode;
++		if (op == Opcode::BUFFER_ATOMIC_ADD) {
++			places += inst.glc ? 1u : 0u;
++		} else if (op >= Opcode::BUFFER_ATOMIC_SWAP && op <= Opcode::BUFFER_ATOMIC_FMAX) {
++			others += op == Opcode::BUFFER_ATOMIC_SWAP ? 0u : 1u;
++		} else if ((op >= Opcode::BUFFER_STORE_FORMAT_X && op <= Opcode::BUFFER_STORE_FORMAT_D16_XYZW) ||
++		           (op >= Opcode::BUFFER_STORE_BYTE && op <= Opcode::BUFFER_STORE_DWORDX4) ||
++		           (op >= Opcode::TBUFFER_STORE_FORMAT_X && op <= Opcode::TBUFFER_STORE_FORMAT_XYZW)) {
++			stores++;
++		}
++	}
++	const bool simulates = places != 0 && others == 0 && stores >= 4 && stores > places;
++	if (!simulates) {
++		std::fprintf(stderr,
++		             "[async-compute] 0x%016llx is no simulation (%u additions with a result, %u other atomic operations, "
++		             "%u stores): never left out\n",
++		             static_cast<unsigned long long>(params.hash), places, others, stores);
++	}
++	const std::lock_guard lock(mutex);
++	return known.try_emplace(params.hash, simulates).first->second;
++}
++
+ size_t AsyncComputeMinCodeWords() {
+ 	static const size_t words = [] {
+ 		const char* value = std::getenv("KYTY_ASYNC_COMPUTE_WORDS");
+@@ -204,7 +253,7 @@ bool AsyncComputeCandidate(const HW::ComputeShaderInfo& cs_regs) {
+ 	if (mode == 0 || !Config::AsyncPipelinesEnabled()) {
+ 		return false;
+ 	}
+-	return mode != 1 || (cs_regs.cs_regs.num_thread_x == 64 && cs_regs.cs_regs.num_thread_y <= 1 &&
++	return mode == 2 || (cs_regs.cs_regs.num_thread_x == 64 && cs_regs.cs_regs.num_thread_y <= 1 &&
+ 	                     cs_regs.cs_regs.num_thread_z <= 1);
+ }
+ 
+@@ -216,12 +265,17 @@ static const ShaderModule* AsyncComputeProgram(PipelineCache& cache, const HW::C
+ 	const auto* module = cache.GetComputeProgramQueued(cs_regs, input_info, AsyncComputeMinCodeWords(), queued);
+ 	left_out = module == nullptr &&
+ 	           (queued || LeftOut().contains(static_cast<uint64_t>(cs_regs.cs_regs.data_addr)));
++	if (left_out && !SimulatesParticles(cs_regs)) {
++		left_out = false;
++		return cache.GetComputeProgram(cs_regs, input_info); // waits for the workers
++	}
+ 	return module;
+ }
+ 
+ // Execution thread. True when the dispatch is to be left out: a simulation whose pipeline is still compiling in
+ // the background (or, for a kept dispatch offered again, a simulation at all).
+-static bool LeftOutWhileCompiling(PipelineCache& cache, const ShaderComputeInputInfo& input_info) {
++static bool LeftOutWhileCompiling(PipelineCache& cache, const HW::ComputeShaderInfo& cs_regs,
++                                  const ShaderComputeInputInfo& input_info) {
+ 	const auto mode = AsyncComputeMode();
+ 	if (mode == 0 || !Config::AsyncPipelinesEnabled()) {
+ 		return false;
+@@ -230,7 +284,7 @@ static bool LeftOutWhileCompiling(PipelineCache& cache, const ShaderComputeInput
+ 	const auto& program = module.info;
+ 	const bool  one_row = input_info.threads_num[0] == 64 && input_info.threads_num[1] <= 1 &&
+ 	                      input_info.threads_num[2] <= 1;
+-	if ((mode == 1 && !one_row) || program.table_mode || module.spirv_words < AsyncComputeMinCodeWords() * 6) {
++	if ((mode != 2 && !one_row) || program.table_mode || module.spirv_words < AsyncComputeMinCodeWords() * 6) {
+ 		return false;
+ 	}
+ 	const bool writes_images = std::ranges::any_of(program.info.images, [](const auto& image) { return image.written; });
+@@ -243,7 +297,7 @@ static bool LeftOutWhileCompiling(PipelineCache& cache, const ShaderComputeInput
+ 	if (writes_images || !writes_buffers || !counts) {
+ 		return false;
+ 	}
+-	return t_running_left_out || cache.TryGetComputePipeline(input_info) == nullptr;
++	return (t_running_left_out || cache.TryGetComputePipeline(input_info) == nullptr) && SimulatesParticles(cs_regs);
+ }
+ 
+ void RenderExecutor::RunLeftOutDispatches(CommandBuffer& buffer) {
+@@ -1307,7 +1361,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
+ 		compute_module = m_context.GetPipelineCache().GetComputeProgram(cs_regs, input_info, true);
+ 	}
+ 	if (compute_module == nullptr) return;
+-	if (!device_sort && LeftOutWhileCompiling(m_context.GetPipelineCache(), input_info)) {
++	if (!device_sort && LeftOutWhileCompiling(m_context.GetPipelineCache(), cs_regs, input_info)) {
+ 		NoteLeftOut(cs_regs, 0, thread_group_x, thread_group_y, thread_group_z, mode, 0, async_compute,
+ 		            m_context.FrameNumber(), false);
+ 		return;
+@@ -1768,7 +1822,7 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
+ 		if (gate) TableSource::FinishResolverGate(m_context, *gate, nullptr, false, pre_resolved);
+ 		return;
+ 	}
+-	if (LeftOutWhileCompiling(m_context.GetPipelineCache(), input_info)) {
++	if (LeftOutWhileCompiling(m_context.GetPipelineCache(), cs_regs, input_info)) {
+ 		NoteLeftOut(cs_regs, 2, 0, 0, 0, mode, args_addr, async_compute, m_context.FrameNumber(),
+ 		            false);
+ 		if (gate) TableSource::FinishResolverGate(m_context, *gate, nullptr, false, pre_resolved);
+@@ -2020,7 +2074,7 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
+ 	}
+ 	if (watch_resolver) TableSource::OwnershipResolver(false);
+ 	if (compute_module == nullptr) return;
+-	if (LeftOutWhileCompiling(m_context.GetPipelineCache(), input_info)) {
++	if (LeftOutWhileCompiling(m_context.GetPipelineCache(), cs_regs, input_info)) {
+ 		NoteLeftOut(cs_regs, 1, 0, 0, 0, mode, args_addr, async_compute, m_context.FrameNumber(),
+ 		            false);
+ 		return;

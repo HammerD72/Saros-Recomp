@@ -1,0 +1,136 @@
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/cache/streamBuffer.cpp b/source/core/kyty/graphics/host_gpu/renderer/cache/streamBuffer.cpp
+index c2a5820f302272ffa7d3dbd9e4a87a2f54871d7a..ab0cf09b687bfa00da508e80040b0f8cae90d000 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/cache/streamBuffer.cpp
++++ b/source/core/kyty/graphics/host_gpu/renderer/cache/streamBuffer.cpp
+@@ -29,6 +29,27 @@ __declspec(dllimport) int __stdcall   ReadProcessMemory(void* process, const voi
+ }
+ #endif
+ 
++#if defined(_WIN32) && defined(__x86_64__)
++// Writes the first byte of a page back to itself in one atomic step, so it cannot undo a write of another thread.
++// 0: the page cannot be written. TouchPageFault leads a fault of the write to KytyTouchPageGone.
++extern "C" int        KytyTouchPage(void* page) noexcept;
++extern "C" const char KytyTouchPageWrite[];
++extern "C" const char KytyTouchPageGone[];
++__asm__(".text\n"
++        ".p2align 4\n"
++        ".globl KytyTouchPage\n"
++        "KytyTouchPage:\n"
++        "\tmovl $1, %eax\n"
++        ".globl KytyTouchPageWrite\n"
++        "KytyTouchPageWrite:\n"
++        "\tlock orb $0, (%rcx)\n"
++        "\tretq\n"
++        ".globl KytyTouchPageGone\n"
++        "KytyTouchPageGone:\n"
++        "\txorl %eax, %eax\n"
++        "\tretq\n");
++#endif
++
+ namespace Libs::Graphics {
+ 
+ namespace {
+@@ -257,6 +278,54 @@ uint64_t HostWalkStop::Faults() noexcept {
+ }
+ #endif
+ 
++#if defined(_WIN32) && defined(__x86_64__)
++namespace {
++
++LONG CALLBACK TouchPageFault(EXCEPTION_POINTERS* exception) noexcept {
++	if (exception->ContextRecord->Rip != reinterpret_cast<uintptr_t>(KytyTouchPageWrite)) {
++		return EXCEPTION_CONTINUE_SEARCH;
++	}
++	exception->ContextRecord->Rip = reinterpret_cast<uintptr_t>(KytyTouchPageGone);
++	return EXCEPTION_CONTINUE_EXECUTION;
++}
++
++} // namespace
++
++// The driver's import reads the first byte of every page and writes it back. The first write to a page through this
++// view faults, because Windows marks the page as changed then, and the fault falls between the read and the write.
++// For about 330 ns a guest write to that byte is undone. On a page that is marked already it is a few ns at most
++// (measured on an RTX 4070 SUPER with driver 621.47). So mark every page before, with a write that cannot undo
++// anything. The import of 8 MiB then takes 0.08 ms instead of 0.76 ms, and the guest waits that much less for its end.
++// False: not every page could be written, because the guest gave memory back meanwhile.
++static bool PreparePagesForImport(uint8_t* host, uint64_t size) noexcept {
++	static const bool enabled = [] {
++		const char* value = std::getenv("KYTY_IMPORT_PREPARE_WRITES");
++		if (value != nullptr && value[0] == '0') {
++			return false;
++		}
++		// Registered here, late, to stand before the handlers that treat an unexpected fault as fatal.
++		if (AddVectoredExceptionHandler(1, &TouchPageFault) == nullptr) {
++			return false;
++		}
++		std::fprintf(stderr, "[alias-import] pages are marked as changed before their import\n");
++		return true;
++	}();
++	if (!enabled) {
++		return false;
++	}
++	for (uint64_t offset = 0; offset < size; offset += 4096) {
++		if (KytyTouchPage(host + offset) == 0) {
++			return false;
++		}
++	}
++	return true;
++}
++#elif defined(_WIN32)
++static bool PreparePagesForImport(uint8_t*, uint64_t) noexcept {
++	return false;
++}
++#endif
++
+ HostChunk::~HostChunk() {
+ 	if (memory != nullptr) {
+ 		graphics->device.freeMemory(memory);
+@@ -315,11 +384,15 @@ bool HostChunk::Import() noexcept {
+ 	// table entries are not valid until first use, and the pin resolved each one inside the driver at about 1.3 us a
+ 	// page. Reading the range here resolves them on this thread first. ReadProcessMemory fails instead of faulting
+ 	// if the range went away. KYTY_IMPORT_PRETOUCH=0 leaves it out.
++	// A write does the same and more (see PreparePagesForImport). KYTY_IMPORT_PREPARE_WRITES=0 only reads, as before.
+ 	static const bool pretouch = [] {
+ 		const char* value = std::getenv("KYTY_IMPORT_PRETOUCH");
+ 		return value == nullptr || value[0] != '0';
+ 	}();
+-	if (pretouch) {
++	const auto touch = [&] {
++		if (!pretouch || PreparePagesForImport(host, size)) {
++			return;
++		}
+ 		constexpr uint64_t Step = uint64_t {1} << 20;
+ 		static thread_local std::vector<uint8_t> scratch(Step);
+ 		for (uint64_t offset = 0; offset < size; offset += Step) {
+@@ -329,7 +402,8 @@ bool HostChunk::Import() noexcept {
+ 				break;
+ 			}
+ 		}
+-	}
++	};
++	touch();
+ #endif
+ 	// KYTY_IMPORT_TIMING=1 logs each import with steady-clock times ([slow-submit] and [exec-op] use the same clock).
+ 	static const bool timing = [] {
+@@ -343,7 +417,9 @@ bool HostChunk::Import() noexcept {
+ 		return value != nullptr && value[0] == '1';
+ 	}();
+ 	// KYTY_IMPORT_REPEAT=N (test): N more imports of the range, each freed at once, before the one that is kept. It
+-	// multiplies the chance that the kernel's write-back of a page's first byte meets a guest write.
++	// multiplies the chance that the kernel's write-back of a page's first byte meets a guest write. Before the next
++	// import the range leaves this process's working set. Its pages would stay marked as changed otherwise, and the
++	// repeats would add almost nothing.
+ 	static const int repeat = [] {
+ 		const char* value = std::getenv("KYTY_IMPORT_REPEAT");
+ 		return value != nullptr ? std::atoi(value) : 0;
+@@ -384,6 +460,10 @@ bool HostChunk::Import() noexcept {
+ 			vk::DeviceMemory extra;
+ 			if (graphics->device.allocateMemory(&allocate_info, nullptr, &extra) != vk::Result::eSuccess) break;
+ 			graphics->device.freeMemory(extra);
++#if defined(_WIN32)
++			VirtualUnlock(host, static_cast<size_t>(size));
++			touch();
++#endif
+ 		}
+ 		// The driver also walks the range with VirtualQuery, under the same lock, and one query runs on to the end of
+ 		// the pages that share a state and protection: up to several GiB of the view past the range, at about 13 ms a

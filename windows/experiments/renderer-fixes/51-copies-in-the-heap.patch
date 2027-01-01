@@ -1,0 +1,15 @@
+diff --git a/source/core/kyty/graphics/host_gpu/renderer/pipeline/imageHeap.cpp b/source/core/kyty/graphics/host_gpu/renderer/pipeline/imageHeap.cpp
+index e8aeb2e618995e794a37a44cfa56d8253a427c7f..a06a78e8d9f697fcb73aa996e06ad89279078551 100644
+--- a/source/core/kyty/graphics/host_gpu/renderer/pipeline/imageHeap.cpp
++++ b/source/core/kyty/graphics/host_gpu/renderer/pipeline/imageHeap.cpp
+@@ -1039,8 +1039,9 @@ void ImageHeap::Commit(CommandBuffer& buffer, vk::PipelineBindPoint bind_point,
+ 
+ void ImageHeap::UnmapMemory(uint64_t address, uint64_t size) {
+ 	TakeChanges();
++	// A copy of an image has no memory of its own, so its range is empty and lies nowhere.
+ 	const auto other = [&](const Image::HeapChange& change) {
+-		return !ImageRangeOverlaps(change.data, {address, size});
++		return change.data.size == 0 || !ImageRangeOverlaps(change.data, {address, size});
+ 	};
+ 	{
+ 		std::scoped_lock lock {Image::heap_mutex};
